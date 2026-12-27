@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(300)]
 
 ARANGO_DB = "agent_access_it"
-ORGS, USERS, TEAMS = CollectionNames.ORGS.value, CollectionNames.USERS.value, CollectionNames.TEAMS.value
+ORGS, USERS, TEAMS, APPS = (c.value for c in (CollectionNames.ORGS, CollectionNames.USERS, CollectionNames.TEAMS, CollectionNames.APPS))
 AGENTS, TEMPLATES, PERMISSION = CollectionNames.AGENT_INSTANCES.value, CollectionNames.AGENT_TEMPLATES.value, CollectionNames.PERMISSION.value
 
 logger = logging.getLogger("agent-access-it")
@@ -74,7 +74,7 @@ async def world(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch)
         assert await graph.batch_upsert_nodes([{"_key": ids["tpl"], "name": "tpl", "description": "d", "startMessage": "s", "systemPrompt": "p", "orgId": ids["org"],
                                                 "isActive": True, "isDeleted": False, "createdBy": ids["owner"], "createdAtTimestamp": now}], TEMPLATES)
         assert await graph.batch_upsert_nodes([{"_key": ids["agent"], "name": "agent", "description": "d", "startMessage": "s", "systemPrompt": "p", "models": [],
-                                                "createdBy": ids["owner"], "createdAtTimestamp": now, "updatedAtTimestamp": now, "isDeleted": False}], AGENTS)
+                                                "createdBy": ids["owner"], "createdAtTimestamp": now, "updatedAtTimestamp": now, "isDeleted": False, "orgId": ids["org"]}], AGENTS)
         assert await graph.batch_create_edges([
             _edge(USERS, ids["owner"], TEMPLATES, ids["tpl"], "USER", "OWNER"),
             _edge(USERS, ids["writer"], TEMPLATES, ids["tpl"], "USER", "WRITER"),
@@ -98,7 +98,7 @@ async def test_a_templates_listed_edit_and_delete_rights_are_what_the_writes_all
 
 async def test_an_agents_permission_check_reads_through_the_callers_transaction(world: tuple[IGraphDBProvider, dict[str, str]]) -> None:
     graph, ids = world
-    txn = await graph.begin_transaction(read=[USERS, ORGS, AGENTS, PERMISSION], write=[AGENTS, PERMISSION], explicit=True)
+    txn = await graph.begin_transaction(read=[USERS, ORGS, AGENTS, PERMISSION], write=[AGENTS, PERMISSION, ORGS, APPS], explicit=True)
     try:
         assert await graph.check_agent_permission(ids["agent"], ids["writer"], ids["org"], transaction=txn) is None
         assert await graph.batch_create_edges([_edge(USERS, ids["writer"], AGENTS, ids["agent"], "USER", "OWNER")], PERMISSION, transaction=txn)
@@ -116,7 +116,7 @@ async def test_an_agents_permission_check_reads_through_the_callers_transaction(
 
 async def test_an_agents_permission_update_checks_the_owner_in_the_callers_transaction(world: tuple[IGraphDBProvider, dict[str, str]]) -> None:
     graph, ids = world
-    txn = await graph.begin_transaction(read=[USERS, ORGS, AGENTS, PERMISSION, TEAMS], write=[AGENTS, PERMISSION], explicit=True)
+    txn = await graph.begin_transaction(read=[USERS, ORGS, AGENTS, PERMISSION, TEAMS], write=[AGENTS, PERMISSION, ORGS, APPS], explicit=True)
     try:
         assert await graph.batch_create_edges([_edge(USERS, ids["writer"], AGENTS, ids["agent"], "USER", "OWNER"),
                                                _edge(USERS, ids["teamowner"], AGENTS, ids["agent"], "USER", "READER")], PERMISSION, transaction=txn)
@@ -159,3 +159,28 @@ async def test_a_failed_agent_usage_read_raises_and_the_same_read_answers_once_t
         with pytest.raises(ConnectionError):
             await graph.get_agents_by_web_search_provider(ids["org"], "serper")
     assert await usage() == ([ids["agent"]], [ids["agent"]])
+
+
+async def test_a_failed_agent_or_template_read_raises_when_asked_and_answers_absent_otherwise(
+    world: tuple[IGraphDBProvider, dict[str, str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A route answers 404 or "no agents" on the absent answer, so it asks for the failure instead.
+    graph, ids = world
+    assert await graph.batch_create_edges([_edge(USERS, ids["owner"], AGENTS, ids["agent"], "USER", "OWNER")], PERMISSION)
+    reads = {
+        "check_agent_permission": ((ids["agent"], ids["owner"], ids["org"]), None),
+        "get_agent": ((ids["agent"], ids["org"]), None),
+        "get_template": ((ids["tpl"], ids["owner"]), None),
+        "get_all_agents": ((ids["owner"], ids["org"]), []),
+        "get_all_agent_templates": ((ids["owner"],), []),
+    }
+    for name, (args, _) in reads.items():
+        assert await getattr(graph, name)(*args, raise_on_error=True), name
+    with monkeypatch.context() as down:
+        down.setattr(*((graph.http_client, "execute_aql") if hasattr(graph, "http_client") else (graph.client, "execute_query")), _down)
+        for name, (args, absent) in reads.items():
+            with pytest.raises(ConnectionError):
+                await getattr(graph, name)(*args, raise_on_error=True)
+            assert await getattr(graph, name)(*args) == absent, name
+    for name, (args, _) in reads.items():
+        assert await getattr(graph, name)(*args, raise_on_error=True), name

@@ -4,6 +4,8 @@
  * functions. Creating an organisation runs as the new organisation: its context is bound from the ids `allocateIds` chose,
  * and the administrator, the two default groups and the sign-in configuration are written beside it in the same unit.
  */
+import { markOrgSessionsEnded } from '../../utils/session-ended-marker';
+import { BadRequestError } from '../../errors/http.errors';
 import { ValidationError } from '../../errors/validation.error';
 import {
   runWithOrgContext,
@@ -12,7 +14,7 @@ import {
 } from '../../context/orgContext';
 import { getIdentityPort } from '../identity';
 import { stripNul } from '../strip-nul';
-import { assertOrg, inUnit, newObjectId } from '../pg-util';
+import { assertOrg, inUnit, newObjectId, registerLockKey } from '../pg-util';
 import { nextSlug } from '../slug/pg';
 import type {
   NewOrgIds,
@@ -27,6 +29,9 @@ import type { Importable, ImportStats, NeutralDoc } from '../import';
 import { importOrgDocs } from './pg-import';
 import { callerSlug, slugRefused } from './slug';
 import { kernelTx } from '../pg';
+
+/** Held from the check for a live organisation to the commit of the one that is created. */
+const ONLY_ORG_LOCK = registerLockKey('identity_only_org', 7420);
 
 interface OrgRow {
   org_id: string;
@@ -91,6 +96,10 @@ export class PgOrgRepository implements OrgRepository, Importable {
   }
   async count(): Promise<number> {
     return getIdentityPort().orgCount(false);
+  }
+
+  async countLive(): Promise<number> {
+    return getIdentityPort().orgCount(true);
   }
 
   async isActive(orgId: string): Promise<boolean> {
@@ -249,15 +258,22 @@ export class PgOrgRepository implements OrgRepository, Importable {
     });
   }
 
-  async softDelete(orgId: string): Promise<OrgDto | null> {
-    return inUnit(undefined, { write: true }, async (k) => {
+  async softDelete(
+    orgId: string,
+    opts: { deletedByUser?: string } = {},
+  ): Promise<OrgDto | null> {
+    const removed = await inUnit(undefined, { write: true }, async (k) => {
       assertOrg(k, orgId);
       const { rows } = await k.query<OrgRow>(
-        `/* pipeshub:identity.org_soft_delete */ UPDATE identity.orgs o SET is_deleted = true, updated_at = $2 WHERE o.org_id = $1 AND NOT o.is_deleted RETURNING ${COLS}`,
-        [k.orgId, new Date()],
+        `/* pipeshub:identity.org_soft_delete */ UPDATE identity.orgs o SET is_deleted = true, updated_at = $2, deleted_at = COALESCE(o.deleted_at, $2), deleted_by_user = coalesce($3, o.deleted_by_user) WHERE o.org_id = $1 AND NOT o.is_deleted RETURNING ${COLS}`,
+        [k.orgId, new Date(), opts.deletedByUser ?? null],
       );
-      return rows[0] ? dto(rows[0]) : null;
+      const row = rows[0] ? dto(rows[0]) : null;
+      // Everyone in a removed organisation loses their session, in the Python services too (once this commits).
+      if (row) k.afterCommit(() => markOrgSessionsEnded(orgId));
+      return row;
     });
+    return removed;
   }
 
   async createWithAdmin(
@@ -298,6 +314,14 @@ export class PgOrgRepository implements OrgRepository, Importable {
 
     const org = await inUnit(tx, { write: true }, async (k) => {
       assertOrg(k, orgId);
+      if (input.onlyOrg) {
+        await k.advisoryXactLock(ONLY_ORG_LOCK, 1);
+        const { rows: live } = await k.query<{ n: string }>(
+          '/* pipeshub:identity.org_count */ SELECT identity.org_count(true) AS n',
+        );
+        if (Number(live[0]?.n ?? 0) > 0)
+          throw new BadRequestError('There is already an organization');
+      }
       const now = new Date();
       // A chosen slug is claimed across the install first (malformed and taken answer alike); without one, the column's own
       // default (the shared counter).

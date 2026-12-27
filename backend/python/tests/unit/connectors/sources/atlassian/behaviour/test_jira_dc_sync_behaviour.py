@@ -26,8 +26,10 @@ from atlassian_behaviour_fakes import (
 from fastapi import HTTPException
 
 from app.config.constants.arangodb import AccessRule, CollectionNames
+from app.connectors.core.base.connector.failure_notices import ReconnectRequiredError
 from app.connectors.core.sync import sync_runner
-from app.connectors.sources.atlassian.core.jira_issue_security import (
+from app.connectors.core.sync.sync_errors import classify_sync_error
+from app.ee.permission_sync.jira_issue_security import (
     IssueSecurityContext,
     SchemeKnowledge,
 )
@@ -36,6 +38,7 @@ from app.connectors.sources.atlassian.jira_data_center.connector import (
     DC_EPIC_LINK_SCHEMA_CUSTOM,
     MAX_FAILED_ISSUE_ATTEMPTS,
     JiraDataCenterConnector,
+    _non_user_rows,
     _parse_jira_dc_user_list_page,
 )
 from app.connectors.sources.atlassian.jira_data_center_personal.connector import (
@@ -66,10 +69,17 @@ class JiraRecordsDb(FakeRecordsDb):
             for e in ("alice@example.com", "bob@example.com", "carol@example.com", "dave@example.com", "eve@example.com")
         ]
         self.cached_app_users: list[AppUser] = []
+        self.stripped_nodes: list[str] = []  # users whose own grants were removed, their link kept
         self.app_roles: dict[str, list[Any]] = {}
         self.groups_saved: dict[str, list[Any]] = {}
+        self.fail_active_users = False
 
-    async def get_all_active_users(self) -> list[Any]:
+    async def get_all_active_users(self, *, raise_on_error: bool = False) -> list[Any]:
+        """As the stores answer: a failed read raises with ``raise_on_error``, else reads as no users."""
+        if self.fail_active_users:
+            if raise_on_error:
+                raise RuntimeError("database unavailable")
+            return []
         return self.platform_users
 
     async def get_all_app_users(self, connector_id: str, *, raise_on_error: bool = False) -> list[AppUser]:
@@ -82,6 +92,13 @@ class JiraRecordsDb(FakeRecordsDb):
         await super().on_new_app_users(users)
         listed = {u.source_user_id for u in users}
         self.withdrawn_users = [u for u in self.withdrawn_users if u.source_user_id not in listed]
+
+    async def remove_user_node_access_to_connector(self, connector_id: str, user_node_id: str) -> int:
+        self.stripped_nodes.append(user_node_id)
+        return 0
+
+    async def unlink_authenticator(self, connector_id: str) -> None:
+        self.authenticator_unlinked = True
 
     async def on_new_app_roles(self, roles: list[tuple[Any, list[Any]]]) -> None:
         for role, members in roles:
@@ -371,9 +388,12 @@ class TestFullSync:
             (EntityType.GROUP, "devs"),
             (EntityType.GROUP, "jira-software-users"),
             (EntityType.ROLE, "ENG_10002"),
-            (EntityType.USER, "bob@example.com"),
+            (EntityType.USER, "bob-key"),
             (EntityType.ROLE, "ENG_projectLead"),
         }
+        assert [p.email for p in acl if p.entity_type == EntityType.USER] == ["bob@example.com"], (
+            "a user grant names the account by its user key as well as its address"
+        )
         assert len(acl) == 5, "duplicate grants collapse; non-browse grants (EDIT_ISSUES to admins) are ignored"
         assert all(p.type == PermissionType.READ for p in acl)
 
@@ -411,6 +431,42 @@ class TestFullSync:
 
         assert jira.calls("GET", f"{API}/user/list") == []
         assert store.sync_points == {}
+
+
+    async def test_a_sync_takes_the_old_accounts_grants_before_linking_a_new_account_with_its_address(
+        self, jira, db, store, search,
+    ) -> None:
+        """alice's link names an account Jira no longer lists (deactivated, so it lost product access); her address is
+        on a new account. The sync removes her grants, by her node, before it links the new account; the next sync,
+        whose stored link names the new account, removes nothing."""
+        stub_site(jira, search)
+        first_page_eng(search)
+        db.cached_app_users = [AppUser(id="node-alice", app_name="JIRA DATA CENTER", connector_id=CONNECTOR_ID,
+                                       source_user_id="JIRAUSER10001", email="alice@example.com", full_name="alice")]
+        events: list[tuple] = []
+        link = db.on_new_app_users
+
+        async def remove(connector_id: str, node: str) -> int:
+            events.append(("remove", connector_id, node))
+            return 1
+
+        async def linked(users: list[Any]) -> None:
+            events.append(("link", sorted(u.source_user_id for u in users)))
+            await link(users)
+
+        db.remove_user_node_access_to_connector = remove
+        db.on_new_app_users = linked
+        connector, _ = await make_connector(db, store)
+
+        await connector.run_sync()
+
+        assert events[0] == ("remove", CONNECTOR_ID, "node-alice")
+        assert events[1][0] == "link" and "alice-key" in events[1][1]
+        assert [e for e in events if e[0] == "remove"] == [events[0]]
+        db.cached_app_users = []  # the store now holds the link the sync wrote
+        events.clear()
+        await connector.run_sync()
+        assert not [e for e in events if e[0] == "remove"]
 
 
 class TestIncrementalSync:
@@ -612,6 +668,22 @@ class TestAccessControlSafety:
         assert not any(p.external_id == "jira-software-users" for p in acl)
         assert not any(p.entity_type == EntityType.ORG for p in acl), "never widen to the whole org"
         assert any("admin permission" in t for t in notes.titles())
+
+    async def test_application_roles_forbidden_with_no_owner_email_keeps_the_project_acl(self, jira, db, store, search) -> None:
+        stub_site(jira, search)
+        connector, _ = await make_connector(db, store)
+        await connector.run_sync()
+        before = acl_summary(db.record_group_permissions["10000"])
+        assert any(external_id == "jira-software-users" for _, _, external_id, _ in before)
+
+        connector.creator_email = None
+        jira.on("GET", f"{API}/applicationrole", json_response({"errorMessages": ["no"]}, status=403))
+        await connector.run_sync()
+        assert acl_summary(db.record_group_permissions["10000"]) == before, "a 403 doesn't mean the role has no groups"
+
+        store.sync_points.clear()
+        await run_full_sync(connector, db)
+        assert acl_summary(db.record_group_permissions["10000"]) == before, "the role's group survives a full sync's unlink"
 
     async def test_an_unreadable_group_list_skips_role_sync(self, jira, db, store, search) -> None:
         stub_site(jira, search)
@@ -840,6 +912,7 @@ class TestProductAccess:
         await connector.run_sync()
 
         assert db.withdrawn_users == []
+        assert db.stripped_nodes == [db.cached_app_users[0].id], "the link stays; the old account's grants go"
 
     @pytest.mark.parametrize(
         "pages",
@@ -1158,6 +1231,27 @@ class TestUserDirectoryFallbacks:
         users, cursor = _parse_jira_dc_user_list_page(payload)
         assert [u["key"] for u in users] == expected_keys
         assert cursor == expected_cursor
+
+    def test_a_row_that_is_not_a_user_leaves_whoever_it_was_unknown(self) -> None:
+        """The row is dropped and the read goes on, but it may be anyone: a listing that read it never shows an
+        address it does not hold as absent."""
+        from types import SimpleNamespace
+
+        from app.connectors.core.base.connector.source_user_listing import Presence
+
+        assert _non_user_rows([{"key": "a"}, "junk", None]) == 2
+        assert _non_user_rows({"values": [{"key": "a"}, 7]}) == 1
+        assert _non_user_rows({"users": [{"key": "a"}]}) == 0
+        state = SimpleNamespace(
+            _user_bulk_incomplete=False, _user_bulk_forbidden=False, _user_read_unfinished=False,
+            _user_list_end_unsaid=False, _user_list_rows_dropped=0,
+        )
+        rows = [{"key": "a", "emailAddress": "a@example.com"}]
+        assert JiraDataCenterConnector._listing_of(state, rows, {}).presence("x@example.com") is Presence.ABSENT
+        state._user_list_rows_dropped = 1
+        listing = JiraDataCenterConnector._listing_of(state, rows, {})
+        assert listing.presence("x@example.com") is Presence.UNKNOWN
+        assert listing.presence("a@example.com") is Presence.PRESENT
 
 
 class TestDeletions:
@@ -2027,7 +2121,7 @@ class TestUnfinishedUserRead:
         connector, _ = await make_connector(db, store)
         await connector.run_sync()
         before = acl_summary(db.record_group_permissions["10000"])
-        assert ("EntityType.USER", "PermissionType.READ", None, "carol@example.com") in before
+        assert ("EntityType.USER", "PermissionType.READ", "carol-key", "carol@example.com") in before
 
         # The same project (id 10000) now has the key NEW.
         jira.on("GET", f"{API}/project", json_response([{"id": "10000", "key": "NEW", "name": "Engineering"}]))
@@ -2177,6 +2271,7 @@ class TestUnfinishedUserRead:
 
         graph.unlink_nodes_missed_by_full_sync.assert_awaited_once()
         assert connector.full_sync_coverage().complete is True
+        assert connector.kept_unread_access is False
 
     async def test_a_full_sync_with_an_unreadable_scheme_keeps_the_project_access_after_the_unlink(
         self, jira, db, store, search
@@ -2735,6 +2830,7 @@ class TestUnreadApplicationRoles:
 
         graph.unlink_nodes_missed_by_full_sync.assert_awaited_once()
         assert connector.full_sync_coverage().complete is True
+        assert connector.kept_unread_access is False
 
     async def test_a_full_sync_with_an_unreadable_scheme_keeps_the_project_access_after_the_unlink(
         self, jira, db, store, search
@@ -2859,7 +2955,8 @@ class TestAttachmentMetByTwoWritersAtOnce:
 SCHEME_PATH = f"{API}/permissionscheme/7/permission"
 FIELD_USERS, FIELD_GROUP = "customfield_20000", "customfield_20001"
 REPORTER, ASSIGNEE = {"type": "reporter"}, {"type": "assignee"}
-CAROL = ("EntityType.USER", None, "carol@example.com")
+# A holder grant names the account beside the address the directory resolved.
+CAROL = ("EntityType.USER", "carol-key", "carol@example.com")
 
 
 def scheme_with(jira: AtlassianApiStub, *holders: dict[str, Any], permission: str = "BROWSE_PROJECTS") -> None:
@@ -2909,7 +3006,7 @@ class TestBrowseHolders:
     ) -> None:
         mine = story("1001", "ENG-1", assignee={"key": "bob-key", "name": "bob", "displayName": "Bob"})
         await self.sync(jira, db, store, search, [mine], REPORTER, ASSIGNEE)
-        assert grants(db, "1001") == [("EntityType.USER", None, "bob@example.com"), CAROL]
+        assert grants(db, "1001") == [("EntityType.USER", "bob-key", "bob@example.com"), CAROL]
         assert db.records["1001"].access_rule.value == "OPEN" and db.records["1001"].rewrite_permissions is True
 
         other_db, other_store = JiraRecordsDb(), FakeCheckpointStore()
@@ -2934,7 +3031,7 @@ class TestBrowseHolders:
             {"key": "ghost-key", "name": "ghost"},  # not in the directory and no email
         ]
         await self.sync(jira, db, store, search, [story("1001", "ENG-1", **{FIELD_USERS: users, FIELD_GROUP: {"name": "ops"}})], *holders)
-        assert grants(db, "1001") == [("EntityType.GROUP", "ops", None), ("EntityType.USER", None, "bob@example.com")]
+        assert grants(db, "1001") == [("EntityType.GROUP", "ops", None), ("EntityType.USER", "bob-key", "bob@example.com")]
         assert {FIELD_USERS, FIELD_GROUP} <= set(search.fields_asked[-1]), "the issue read asks for the holder fields"
 
     async def test_a_deactivated_reporter_gets_no_grant(self, jira, db, store, search) -> None:
@@ -3240,10 +3337,12 @@ class TestBrowseHolders:
         scheme_unread(jira)
         await connector.run_sync()
         assert grants(db, "1001") == [CAROL] and store.values_for("project_ENG")["browse_holders"] == "?"
+        assert connector.kept_unread_access is True
 
         jira.on("GET", f"{API}/project/ENG/permissionscheme", {"id": 7})
         await connector.run_sync()
         assert grants(db, "1001") == [CAROL] and store.values_for("project_ENG")["browse_holders"] not in ("", "?")
+        assert connector.kept_unread_access is False
 
     async def test_a_changed_scheme_is_marked_before_its_issues_are_read_again(self, jira, db, store, search) -> None:
         """A walk cut short leaves the marker, so a scheme changed back before the next sync is still read again."""
@@ -3482,10 +3581,70 @@ class TestBrowseHolders:
             "admitted_without_email", {"accounts": '["dave-key"]', "key_only": "[]"})
         searched = len(search.jql)
         await connector.run_sync()
-        assert ("EntityType.USER", None, "bob@example.com") in grants(db, "1001")
+        assert ("EntityType.USER", "bob-key", "bob@example.com") in grants(db, "1001")
         project_searches = [jql for jql in search.jql[searched:] if 'project = "ENG"' in jql]
         assert project_searches and all("updated >=" in jql for jql in project_searches), (
             "the incremental pass alone (its date predicate), no project re-read")
+
+
+class TestFailedUserRead:
+    """A failed read of PipesHub's users is not "no users": the step fails, and nothing is linked or written."""
+
+    async def test_a_failed_read_fails_the_sync_instead_of_ending_it_as_if_there_were_no_users(
+        self, jira, db, store, search,
+    ) -> None:
+        stub_site(jira, search)
+        first_page_eng(search)
+        connector, notes = await make_connector(db, store)
+        db.fail_active_users = True
+
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            await connector.run_sync()
+
+        assert db.app_users == [] and db.records == {} and store.sync_points == {}
+        assert notes.titles(), "the failed sync is reported"
+
+    async def test_a_failed_read_links_no_one_rather_than_leave_hidden_email_accounts_unlinked(
+        self, jira, db, store, search,
+    ) -> None:
+        """dave's Jira email is hidden: he is linked by looking up PipesHub's emails, which a failed read must not empty."""
+        stub_site(jira, search)
+        connector, _ = await make_connector(db, store)
+        db.fail_active_users = True
+
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            await connector._link_users_and_groups()
+
+        assert db.app_users == []
+        db.fail_active_users = False
+        await connector._link_users_and_groups()
+        assert "dave@example.com" in {u.email for u in db.app_users}
+
+
+
+async def _no_licence(connector_id: str | None) -> bool:
+    return True  # what the processor's licence gate answers for a company-wide connector with no key
+
+
+def _access_reads(api: AtlassianApiStub, *parts: str) -> list[str]:
+    return sorted({r.url.path for r in api.requests if any(part in r.url.path for part in parts)})
+
+
+class TestWithoutALicenceKey:
+    """The licence gate holds: the connector still syncs the content, and reads no access from the source."""
+
+    async def test_a_gated_sync_stores_the_issues_and_reads_no_access_from_jira(self, jira, db, store, search) -> None:
+        stub_site(jira, search)
+        first_page_eng(search)
+        db.skips_permission_writes = _no_licence
+        connector, _ = await make_connector(db, store)
+
+        await connector.run_sync()
+
+        assert len(tickets(db)) == 3
+        assert db.record_group_permissions == {"10000": []}, "the project carries no grant of its own"
+        assert db.groups_saved == {} and db.app_roles == {}
+        assert _access_reads(jira, "permissionscheme", "/role", "groups/picker", "issuesecurity") == []
 
 
 async def make_personal_connector(db: JiraRecordsDb, store: FakeCheckpointStore) -> JiraDataCenterPersonalConnector:
@@ -3903,3 +4062,399 @@ class TestAFullSyncKeepsWhatItCouldNotWrite:
         await personal._sync_project_issues(db.record_groups["10000"], [], None)
 
         assert set(db.kept_records) == {stored["1001"], stored["attachment_200"]}
+
+
+SPRINT_SCHEMA = "com.pyxis.greenhopper.jira:gh-sprint"
+FLOAT_SCHEMA = "com.atlassian.jira.plugin.system.customfieldtypes:float"
+
+
+def dc_field_list(sprint_id: str, points_id: str) -> httpx.Response:
+    """GET /rest/api/2/field as Data Center answers it, with this instance's custom field ids."""
+    return json_response([
+        {"id": "summary", "name": "Summary", "custom": False, "navigable": True, "schema": {"type": "string", "system": "summary"}},
+        {"id": EPIC_FIELD, "name": "Epic Link", "custom": True, "schema": {"type": "any", "custom": DC_EPIC_LINK_SCHEMA_CUSTOM}},
+        {"id": "customfield_10005", "name": "Rank", "custom": True,
+         "schema": {"type": "any", "custom": "com.pyxis.greenhopper.jira:gh-lexo-rank"}},
+        {"id": "customfield_10300", "name": "Budget", "custom": True, "schema": {"type": "number", "custom": FLOAT_SCHEMA}},
+        {"id": sprint_id, "name": "Sprint", "custom": True,
+         "schema": {"type": "array", "items": "string", "custom": SPRINT_SCHEMA, "customId": int(sprint_id.split("_")[1])}},
+        {"id": points_id, "name": "Story Points", "custom": True,
+         "schema": {"type": "number", "custom": FLOAT_SCHEMA, "customId": int(points_id.split("_")[1])}},
+    ])
+
+
+def dc_sprint(sid: int, state: str, name: str, complete: str = "<null>") -> str:
+    """Data Center's v2 API writes each sprint as the Java object's string form."""
+    return (
+        f"com.atlassian.greenhopper.service.sprint.Sprint@{sid:08x}[id={sid},rapidViewId=4,state={state},name={name},"
+        f"startDate=2026-09-01T09:00:00.000+02:00,endDate=2026-09-14T17:00:00.000+02:00,completeDate={complete},"
+        f"activatedDate=2026-09-01T09:05:00.000+02:00,sequence={sid},goal=,autoStartStop=false]"
+    )
+
+
+def dc_wont_do_issue(iid: str, key: str, updated: str, sprint_id: str, points_id: str) -> dict[str, Any]:
+    ticket = issue(iid, key, updated)
+    ticket["fields"].update({
+        "status": {"name": "Closed", "id": "6", "statusCategory": {"id": 3, "key": "done", "colorName": "green", "name": "Done"}},
+        "resolution": {"id": "10002", "name": "Won't Do", "description": "This will not be worked on."},
+        "resolutiondate": ts(3),
+        "labels": ["backend", "q4-goal"],
+        "components": [{"id": "10100", "name": "API"}, {"id": "10101", "name": "Search"}],
+        "fixVersions": [{"id": "10200", "name": "8.2.0", "released": False}, {"id": "10201", "name": "8.3.0", "released": False}],
+        sprint_id: [
+            dc_sprint(21, "CLOSED", "ENG Sprint 21, hardening", "2026-09-15T10:00:00.000+02:00"),
+            dc_sprint(22, "ACTIVE", "ENG Sprint 22"),
+        ],
+        points_id: 3.5,
+    })
+    return ticket
+
+
+def dc_plain_issue(iid: str, key: str, updated: str, sprint_id: str, points_id: str) -> dict[str, Any]:
+    ticket = issue(iid, key, updated)
+    ticket["fields"].update({
+        "status": {"name": "Open", "id": "1", "statusCategory": {"id": 2, "key": "new", "colorName": "blue-gray", "name": "To Do"}},
+        "resolution": None, "labels": [], "components": [], "fixVersions": [], sprint_id: None, points_id: None,
+    })
+    return ticket
+
+
+class TestWorkStatusFields:
+    """State category, releases, components, labels, sprints and story points are kept from the search answer."""
+
+    @pytest.mark.parametrize(("sprint_id", "points_id"), [
+        ("customfield_10101", "customfield_10106"),
+        ("customfield_12310", "customfield_12312"),
+    ])
+    async def test_a_sync_stores_them_from_this_instances_own_fields(
+        self, jira, db, store, search, sprint_id, points_id
+    ) -> None:
+        stub_site(jira, search)
+        jira.on("GET", f"{API}/field", dc_field_list(sprint_id, points_id))
+        search.add("ENG", 0, [
+            dc_wont_do_issue("1001", "ENG-1", ts(3), sprint_id, points_id),
+            dc_plain_issue("1002", "ENG-2", ts(4), sprint_id, points_id),
+        ])
+        connector, _ = await make_connector(db, store)
+
+        await connector.run_sync()
+
+        closed, plain = tickets(db)["1001"], tickets(db)["1002"]
+        assert closed.state_category == "cancelled"
+        assert closed.fix_versions == ["8.2.0", "8.3.0"]
+        assert closed.components == ["API", "Search"]
+        assert closed.labels == ["backend", "q4-goal"]
+        assert closed.iterations == ["ENG Sprint 22", "ENG Sprint 21, hardening"], "the active sprint first"
+        assert closed.story_points == 3.5
+        assert plain.state_category == "not_started"
+        assert (plain.fix_versions, plain.components, plain.labels, plain.iterations) == ([], [], [], [])
+        assert plain.story_points is None
+
+        asked = json.loads(jira.calls("POST", f"{API}/search")[0].content)["fields"]
+        assert {"labels", "components", "fixVersions", "resolution", sprint_id, points_id, EPIC_FIELD} <= set(asked)
+        assert "*all" not in asked and "customfield_10300" not in asked, "a float field named otherwise is not points"
+        assert len(jira.calls("GET", f"{API}/field")) == 2, "at init (hierarchy and work fields), then the run's start"
+
+    async def test_a_sprint_or_estimate_change_is_saved_on_the_next_sync(self, jira, db, store, search) -> None:
+        stub_site(jira, search)
+        jira.on("GET", f"{API}/field", dc_field_list("customfield_10101", "customfield_10106"))
+        search.add("ENG", 0, [dc_plain_issue("1001", "ENG-1", ts(3), "customfield_10101", "customfield_10106")])
+        connector, _ = await make_connector(db, store)
+        await connector.run_sync()
+        assert tickets(db)["1001"].iterations == []
+
+        search.pages.clear()
+        search.add("ENG", 0, [dc_wont_do_issue("1001", "ENG-1", ts(5), "customfield_10101", "customfield_10106")])
+        await connector.run_sync()
+
+        saved = tickets(db)["1001"]
+        assert saved.version == 1
+        assert saved.iterations == ["ENG Sprint 22", "ENG Sprint 21, hardening"]
+        assert saved.story_points == 3.5
+        assert saved.state_category == "cancelled"
+        assert len(jira.calls("GET", f"{API}/field")) == 3, "at init, then once at each run's start"
+
+    async def test_an_unreadable_field_list_keeps_the_stored_sprints_and_points(self, jira, db, store, search) -> None:
+        stub_site(jira, search)
+        jira.on("GET", f"{API}/field", dc_field_list("customfield_10101", "customfield_10106"))
+        search.add("ENG", 0, [dc_wont_do_issue("1001", "ENG-1", ts(3), "customfield_10101", "customfield_10106")])
+        first, _ = await make_connector(db, store)
+        await first.run_sync()
+
+        jira.on("GET", f"{API}/field", json_response({"errorMessages": ["Internal server error"]}, status=500))
+        edited = dc_plain_issue("1001", "ENG-1", ts(5), "customfield_10101", "customfield_10106")
+        edited["fields"]["labels"] = ["triaged"]
+        search.pages.clear()
+        search.add("ENG", 0, [edited])
+        second, _ = await make_connector(db, store)
+        await second.run_sync()
+
+        assert second._work_field_ids is None
+        assert len(jira.calls("GET", f"{API}/field")) == 4, "init and run start, for each connector"
+        saved = tickets(db)["1001"]
+        assert saved.version == 1
+        assert saved.iterations == ["ENG Sprint 22", "ENG Sprint 21, hardening"], "unknown is not empty"
+        assert saved.story_points == 3.5
+        assert saved.labels == ["triaged"], "fields the search returned are still saved"
+
+    async def test_a_stored_ticket_the_typed_read_cannot_build_is_not_overwritten(self, jira, db, store, search) -> None:
+        """Neo4j and ArangoDB answer None for a stored ticket they cannot build: the update would clear its sprints."""
+        stub_site(jira, search)
+        jira.on("GET", f"{API}/field", dc_field_list("customfield_10101", "customfield_10106"))
+        search.add("ENG", 0, [dc_wont_do_issue("1001", "ENG-1", ts(3), "customfield_10101", "customfield_10106")])
+        first, _ = await make_connector(db, store)
+        await first.run_sync()
+
+        jira.on("GET", f"{API}/field", json_response({"errorMessages": ["Internal server error"]}, status=500))
+        edited = dc_plain_issue("1001", "ENG-1", ts(5), "customfield_10101", "customfield_10106")
+        edited["fields"]["labels"] = ["triaged"]
+        search.pages.clear()
+        search.add("ENG", 0, [edited])
+        db.typed_unbuildable.add("1001")
+        second, _ = await make_connector(db, store)
+        await second.run_sync()
+
+        saved = tickets(db)["1001"]
+        assert saved.iterations == ["ENG Sprint 22", "ENG Sprint 21, hardening"]
+        assert saved.story_points == 3.5
+        assert saved.labels != ["triaged"], "the write waits until the stored ticket can be read"
+
+    async def test_a_field_created_between_runs_is_read_by_the_next_run(self, jira, db, store, search) -> None:
+        stub_site(jira, search)
+        full = json.loads(dc_field_list("customfield_10101", "customfield_10106").content)
+        without_points = [f for f in full if f["id"] != "customfield_10106"]
+        jira.on("GET", f"{API}/field", json_response(without_points))
+        search.add("ENG", 0, [dc_plain_issue("1001", "ENG-1", ts(3), "customfield_10101", "customfield_10106")])
+        connector, _ = await make_connector(db, store)
+        await connector.run_sync()
+        assert "customfield_10106" not in json.loads(jira.calls("POST", f"{API}/search")[0].content)["fields"]
+
+        jira.on("GET", f"{API}/field", json_response(full))
+        search.pages.clear()
+        search.add("ENG", 0, [dc_wont_do_issue("1001", "ENG-1", ts(5), "customfield_10101", "customfield_10106")])
+        await connector.run_sync()
+
+        asked = json.loads(jira.calls("POST", f"{API}/search")[-1].content)["fields"]
+        assert "customfield_10106" in asked, "the same connector instance reads the new field"
+        assert tickets(db)["1001"].story_points == 3.5
+
+    async def test_a_failed_read_keeps_the_last_good_field_list(self, jira, db, store, search) -> None:
+        stub_site(jira, search)
+        jira.on("GET", f"{API}/field", dc_field_list("customfield_10101", "customfield_10106"))
+        search.add("ENG", 0, [dc_plain_issue("1001", "ENG-1", ts(3), "customfield_10101", "customfield_10106")])
+        connector, _ = await make_connector(db, store)
+        await connector.run_sync()
+
+        jira.on("GET", f"{API}/field", json_response({"errorMessages": ["Internal server error"]}, status=500))
+        search.pages.clear()
+        search.add("ENG", 0, [dc_wont_do_issue("1001", "ENG-1", ts(5), "customfield_10101", "customfield_10106")])
+        await connector.run_sync()
+
+        asked = json.loads(jira.calls("POST", f"{API}/search")[-1].content)["fields"]
+        assert {"customfield_10101", "customfield_10106", EPIC_FIELD} <= set(asked)
+        assert tickets(db)["1001"].iterations == ["ENG Sprint 22", "ENG Sprint 21, hardening"]
+        assert tickets(db)["1001"].story_points == 3.5
+
+
+# What Jira answers an account without Jira product access, by shape (names, keys and emails invented): /myself
+# answers 200 with no application role, the only role is one the account does not hold, and projects stay listed.
+DC_DISCOVERY_ROLE = {
+    "key": "jira-product-discovery", "name": "Jira Product Discovery", "groups": ["discovery-users"],
+    "defaultGroups": ["discovery-users"], "selectedByDefault": False, "defined": True, "numberOfSeats": 3,
+    "remainingSeats": 0, "userCount": 3, "userCountDescription": "users", "hasUnlimitedSeats": False, "platform": False,
+}
+
+
+def dc_myself(*roles: str) -> dict[str, Any]:
+    return {"self": f"{BASE}{API}/user?username=carol", "key": "carol-key", "name": "carol",
+            "emailAddress": "carol@example.com", "displayName": "Carol", "active": True, "timeZone": "UTC",
+            "groups": {"size": 2, "items": []},
+            "applicationRoles": {"size": len(roles), "items": [{"key": r, "name": r} for r in roles]},
+            "expand": "groups,applicationRoles"}
+
+
+def dc_product_group(jira: AtlassianApiStub, *answers: tuple[str, ...], group: str = "jira-software-users") -> None:
+    """The product group's members, one answer per read (the last repeats); other groups as on the stub site."""
+    queue = list(answers)
+
+    def members(request: httpx.Request) -> httpx.Response:
+        if AtlassianApiStub.query(request)["groupname"] == group:
+            keys = queue.pop(0) if len(queue) > 1 else queue[0]
+            return json_response({"values": [{"key": k} for k in keys], "isLast": True})
+        return json_response({"values": [{"key": k} for k in ("alice-key", "carol-key")], "isLast": True})
+
+    jira.on("GET", f"{API}/group/member", members)
+
+
+def dc_lose_product_access(jira: AtlassianApiStub, *, myself: dict[str, Any]) -> None:
+    jira.on("GET", f"{API}/applicationrole", json_response([DC_DISCOVERY_ROLE]))
+    dc_product_group(jira, ("d1-key", "d2-key", "d3-key"), group="discovery-users")
+    jira.on("GET", f"{API}/myself", myself)
+
+
+class TestTheConnectorsAccountLosesProductAccess:
+    """As on Cloud: a product access read that takes the connector's own account out, or many linked accounts, is
+    confirmed by /myself and a second read; once confirmed, access goes at once, and for the connector's own account
+    the sync stops before it reads or removes any content."""
+
+    async def _licensed(self, jira, db, store, search) -> tuple[JiraDataCenterConnector, Notifications]:
+        stub_site(jira, search)
+        jira.on("GET", f"{API}/myself", dc_myself("jira-software"))
+        connector, notes = await make_connector(db, store)
+        await connector.run_sync()
+        assert "carol-key" in {u.source_user_id for u in db.app_users}
+        notes.sent.clear()
+        return connector, notes
+
+    async def test_a_confirmed_loss_withdraws_access_then_stops_before_reading_content(self, jira, db, store, search) -> None:
+        connector, notes = await self._licensed(jira, db, store, search)
+        dc_lose_product_access(jira, myself=dc_myself())
+        since, searched = len(jira.requests), len(search.jql)
+
+        with pytest.raises(ReconnectRequiredError) as stopped:
+            await connector.run_sync()
+
+        assert {u.source_user_id for u in db.withdrawn_users} == set(LICENSED)
+        assert set(db.withdrawals_dropping_grants) == {True}
+        assert getattr(db, "authenticator_unlinked", False)
+        assert f"{API}/project" not in [r.url.path for r in jira.requests[since:]], "no project is listed"
+        assert len(search.jql) == searched, "no issue is read"
+        (notice,) = notes.sent
+        assert "Jira product access" in notice["message"] and "expired" not in notice["message"]
+        assert classify_sync_error(stopped.value)["code"] == "permission"
+
+    async def test_myself_showing_a_role_the_groups_do_not_is_read_as_unread(self, jira, db, store, search) -> None:
+        connector, _ = await self._licensed(jira, db, store, search)
+        dc_lose_product_access(jira, myself=dc_myself("jira-software"))
+        since = len(jira.requests)
+
+        await connector.run_sync()
+
+        assert db.withdrawn_users == []
+        assert f"{API}/project" in [r.url.path for r in jira.requests[since:]], "the sync carries on"
+
+    async def test_a_confirmed_mass_drop_withdraws_at_once_and_warns_once(self, jira, db, store, search) -> None:
+        stub_site(jira, search)
+        many = [user(f"u{i}-key", f"u{i}", f"u{i}@example.com") for i in range(12)]
+        jira.on("GET", f"{API}/user/list", json_response({"values": [user("carol-key", "carol", "carol@example.com"), *many],
+                                                         "isLast": True}))
+        db.platform_users = [type("U", (), {"email": e})() for e in ["carol@example.com", *(u["emailAddress"] for u in many)]]
+        jira.on("GET", f"{API}/myself", dc_myself("jira-software"))
+        dc_product_group(jira, ("carol-key", *(u["key"] for u in many)))
+        connector, notes = await make_connector(db, store)
+        await connector.run_sync()
+        assert len(db.app_users) >= 13
+        notes.sent.clear()
+        dc_product_group(jira, ("carol-key",))
+
+        await connector.run_sync()
+
+        assert sorted(u.source_user_id for u in db.withdrawn_users) == sorted(u["key"] for u in many)
+        (notice,) = [n for n in notes.sent if "removed users without Jira access" in n["title"]]
+        assert "12 of 13 linked Jira users no longer have Jira product access" in notice["message"]
+
+    async def test_the_link_pass_of_a_connector_just_started_confirms_and_stops_on_its_own_account(
+        self, jira, db, store, search,
+    ) -> None:
+        await self._licensed(jira, db, store, search)
+        connector, notes = await make_connector(db, store)
+        dc_lose_product_access(jira, myself=dc_myself())
+        db.authenticator_unlinked = False
+        since = len(jira.requests)
+
+        with pytest.raises(ReconnectRequiredError):
+            await connector._link_users_and_groups()
+
+        assert any(r.url.path == f"{API}/myself" and AtlassianApiStub.query(r).get("expand") == "applicationRoles"
+                   for r in jira.requests[since:]), "the loss is confirmed before anyone loses access"
+        assert {u.source_user_id for u in db.withdrawn_users} == set(LICENSED)
+        assert db.authenticator_unlinked
+        (notice,) = notes.sent
+        assert "Jira product access" in notice["message"] and "reconnect" in notice["message"]
+
+    async def test_a_confirmed_mass_drop_in_the_link_pass_warns_once(self, jira, db, store, search) -> None:
+        stub_site(jira, search)
+        many = [user(f"u{i}-key", f"u{i}", f"u{i}@example.com") for i in range(12)]
+        jira.on("GET", f"{API}/user/list", json_response({"values": [user("carol-key", "carol", "carol@example.com"), *many],
+                                                         "isLast": True}))
+        db.platform_users = [type("U", (), {"email": e})() for e in ["carol@example.com", *(u["emailAddress"] for u in many)]]
+        jira.on("GET", f"{API}/myself", dc_myself("jira-software"))
+        dc_product_group(jira, ("carol-key", *(u["key"] for u in many)))
+        connector, notes = await make_connector(db, store)
+        await connector.run_sync()
+        notes.sent.clear()
+        dc_product_group(jira, ("carol-key",))
+
+        await connector._link_users_and_groups()
+
+        assert sorted(u.source_user_id for u in db.withdrawn_users) == sorted(u["key"] for u in many)
+        (notice,) = [n for n in notes.sent if "removed users without Jira access" in n["title"]]
+        assert "12 of 13 linked Jira users no longer have Jira product access" in notice["message"]
+
+    async def test_an_unconfirmed_read_that_left_the_connectors_account_out_makes_no_new_link_for_it(
+        self, jira, db, store, search,
+    ) -> None:
+        stub_site(jira, search)
+        jira.on("GET", f"{API}/myself", dc_myself("jira-software"))
+        dc_product_group(jira, ("alice-key",))
+        connector, _ = await make_connector(db, store)
+        registered: list[str | None] = []
+        original = connector.register_authenticated_source_user
+
+        async def spy(email: str | None, source_user_id: str | None, **kwargs: object) -> None:
+            registered.append(source_user_id)
+            await original(email, source_user_id, **kwargs)
+
+        connector.register_authenticated_source_user = spy
+
+        # /myself shows a Jira role the product group does not: the read is unread.
+        await connector.run_sync()
+
+        assert "carol-key" not in {u.source_user_id for u in db.app_users}
+        assert registered == []
+
+    async def test_a_confirming_role_read_that_fails_leaves_project_grants_to_the_first_read(
+        self, jira, db, store, search,
+    ) -> None:
+        connector, _ = await self._licensed(jira, db, store, search)
+        before = acl_summary(db.record_group_permissions["10000"])
+        dc_product_group(jira, tuple(k for k in LICENSED if k != "carol-key"))
+        jira.on("GET", f"{API}/myself", dc_myself())
+        role = [{"key": "jira-software", "groups": ["jira-software-users"]}]
+        answers = [json_response(role), json_response({"errorMessages": ["forbidden"]}, status=403)]
+        jira.on("GET", f"{API}/applicationrole", lambda r: answers.pop(0) if len(answers) > 1 else answers[0])
+
+        await connector.run_sync()
+
+        assert db.withdrawn_users == [], "unconfirmed: nobody withdrawn"
+        assert acl_summary(db.record_group_permissions["10000"]) == before
+
+    async def test_a_link_pass_whose_authenticator_unlink_fails_still_tells_the_owner(self, jira, db, store, search) -> None:
+        connector, notes = await self._licensed(jira, db, store, search)
+        dc_lose_product_access(jira, myself=dc_myself())
+        connector.data_entities_processor.unlink_authenticator = AsyncMock(side_effect=RuntimeError("store down"))
+
+        with pytest.raises(ReconnectRequiredError):
+            await connector._link_users_and_groups()
+
+        (notice,) = notes.sent
+        assert "Jira product access" in notice["message"]
+
+    async def test_a_withdrawal_the_permission_write_gate_skips_is_not_reported(self, jira, db, store, search) -> None:
+        stub_site(jira, search)
+        many = [user(f"u{i}-key", f"u{i}", f"u{i}@example.com") for i in range(12)]
+        jira.on("GET", f"{API}/user/list", json_response({"values": [user("carol-key", "carol", "carol@example.com"), *many],
+                                                         "isLast": True}))
+        db.platform_users = [type("U", (), {"email": e})() for e in ["carol@example.com", *(u["emailAddress"] for u in many)]]
+        jira.on("GET", f"{API}/myself", dc_myself("jira-software"))
+        dc_product_group(jira, ("carol-key", *(u["key"] for u in many)))
+        connector, notes = await make_connector(db, store)
+        await connector.run_sync()
+        notes.sent.clear()
+        dc_product_group(jira, ("carol-key",))
+        db.skip_permission_writes = True
+
+        await connector.run_sync()
+
+        assert [n for n in notes.sent if "removed users without Jira access" in n["title"]] == []
+        assert connector._withdrawn_count == 0

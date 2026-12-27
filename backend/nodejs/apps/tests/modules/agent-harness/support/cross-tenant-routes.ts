@@ -184,6 +184,9 @@ export interface TenantIds {
   scheduleId: string;
   memoryId: string;
   agentMemoryId: string;
+  /** The owner's partition of the memory index, and one content in it. */
+  partitionKey: string;
+  contentKey: string;
   publicationId: string;
   unknownRunId: string;
   unknownInteractionId: string;
@@ -236,6 +239,8 @@ const SESSION_ROWS = (base: string, agent: boolean): Record<string, CrossTenantR
   // ACTRESULTS: an opened step's result. The seeded chat run made no tool call, so only the agent route has a positive control.
   [`GET ${base}/runs/:runId/steps/:toolCallId`]: agent ? { guard: 'owner', live: true } : { guard: 'owner' },
   [`GET ${base}/runs/:runId/followups`]: { guard: 'owner', live: true },
+  // ADR-MEM-03 D2: what the turn kept is the run's person's own.
+  [`GET ${base}/runs/:runId/memories`]: { guard: 'owner', live: true },
   [`GET ${base}/usage`]: { guard: 'owner', live: true },
   [`POST ${base}/compact`]: { guard: 'owner', body: () => ({ focus: 'qa26' }) },
   [`GET ${base}/runs/:runId/interactions/authority`]: { guard: 'owner', live: true, adminMay: true },
@@ -305,6 +310,8 @@ const CONVERSATION_ROWS = (base: string, agent: boolean): Record<string, CrossTe
         // Main's pinned chats (#4363): the owner's own sidebar.
         [`PATCH ${base}/pin`]: { guard: 'owner' },
         [`PATCH ${base}/unpin`]: { guard: 'owner' },
+        // The temporary chat's hard delete: the owner only.
+        [`DELETE ${base}/temporary`]: { guard: 'owner' },
         // Main's model compare (#5358, behind ENABLE_CHAT_COMPARE): the conversation's owner only.
         [`POST ${base}/compare/branch`]: { guard: 'owner', body: () => ({ userMessageId: new Types.ObjectId().toHexString() }) },
         [`GET ${base}/compare`]: { guard: 'owner' },
@@ -329,8 +336,23 @@ export const CROSS_TENANT_ROUTES: Readonly<Record<string, CrossTenantRow>> = {
   [`GET ${INTERNAL}/runs/:runId/audit`]: { guard: 'worker', query: 'orgId={org}' },
   [`POST ${INTERNAL}/runs/claim`]: { guard: 'deployment' },
   [`GET ${INTERNAL}/control-plane/orgs/:orgId/live`]: { guard: 'deployment' },
+  // MEM-V2 V1.3: the memory projector's authority; the deployment's worker credential reads any org's parts.
+  [`GET ${INTERNAL}/memory-index/orgs`]: { guard: 'deployment' },
+  [`GET ${INTERNAL}/memory-index/orgs/:orgId/partitions`]: { guard: 'deployment' },
+  [`POST ${INTERNAL}/memory-index/orgs/:orgId/owners`]: {
+    guard: 'deployment',
+    body: (target) => ({ partitionKeys: [target.partitionKey] }),
+  },
+  [`POST ${INTERNAL}/memory-index/orgs/:orgId/items`]: {
+    guard: 'deployment',
+    body: (target) => ({ partitionKey: target.partitionKey, itemIds: [target.contentKey] }),
+  },
+  [`GET ${INTERNAL}/memory-index/orgs/:orgId/changes`]: { guard: 'deployment', query: 'partitionKey={partitionKey}&after=0' },
+  [`GET ${INTERNAL}/memory-index/orgs/:orgId/listing`]: { guard: 'deployment', query: 'partitionKey={partitionKey}' },
   // C9.04: the internal-only services' metrics; names no org, and no series it answers carries one (R11-MX-9).
   [`GET ${INTERNAL}/metrics`]: { guard: 'deployment' },
+  // ENGINE-SETUP: the operator's engine-readiness CLI; the deployment's worker credential answers about any org.
+  [`GET ${INTERNAL}/engine-readiness`]: { guard: 'deployment' },
   // ADR-OPS-01 D4.3: the egress proxy's stops; names no org beyond null (every org).
   // CPD-7's dual write: the query service's capabilities:sync token, its org in the token.
   [`POST ${CAPABILITY_SYNC_PATH}/`]: { guard: 'service' },
@@ -359,11 +381,37 @@ export const CROSS_TENANT_ROUTES: Readonly<Record<string, CrossTenantRow>> = {
   [`POST ${INTERNAL}/runs/:runId/workspace-key`]: attempt(fenced),
   [`GET ${INTERNAL}/runs/:runId/memories`]: attempt(),
   [`POST ${INTERNAL}/runs/:runId/memories`]: attempt(fenced),
+  // ADR-MEM-03 D3: `recall_memories`, the run-bound token's run only.
+  [`GET ${INTERNAL}/runs/:runId/memories/search`]: { ...attempt(), query: 'q=qa26' },
+  // Memory v2 B1: the pre-run packet's gate, the run-bound token's run only.
+  [`POST ${INTERNAL}/runs/:runId/memories/packet`]: attempt(() => ({ ...fenced(), contentKeys: [] })),
+  // ADR-MEM-04: `forget_memory`'s check before its card, and the forget its person's approval makes.
+  [`GET ${INTERNAL}/runs/:runId/memories/:memoryId/forgettable`]: attempt(),
+  [`POST ${INTERNAL}/runs/:runId/memories/:memoryId/forget`]: attempt(() => ({
+    ...fenced(),
+    interactionId: 'qa26-interaction',
+    callArgsDigest: `sha256:${'a'.repeat(64)}`,
+  })),
   [`POST ${INTERNAL}/runs/:runId/schedules`]: attempt(() => ({
     ...fenced(),
     interactionId: 'ix.approve.kqa26',
     toolId: 'pipeshub@schedules/create',
     arguments: { name: 'qa26', ask: 'qa26?', when: { kind: 'once', at: '2030-01-01T09:00:00Z', timeZone: 'UTC' } },
+  })),
+  // ADR-SCH-03: the schedules toolset's find, the card's read and the approved changes, as the run's person.
+  [`GET ${INTERNAL}/runs/:runId/schedules`]: attempt(),
+  [`GET ${INTERNAL}/runs/:runId/schedules/:scheduleId`]: attempt(),
+  [`POST ${INTERNAL}/runs/:runId/schedules/:scheduleId/update`]: attempt(() => ({
+    ...fenced(),
+    interactionId: 'ix.approve.kqa26',
+    toolId: 'pipeshub@schedules/update',
+    arguments: { id: 'qa26', revision: 0, name: 'qa26' },
+  })),
+  [`POST ${INTERNAL}/runs/:runId/schedules/:scheduleId/delete`]: attempt(() => ({
+    ...fenced(),
+    interactionId: 'ix.approve.kqa26',
+    toolId: 'pipeshub@schedules/delete',
+    arguments: { id: 'qa26', revision: 0 },
   })),
   [`POST ${INTERNAL}/runs/:runId/gateway-token`]: {
     guard: 'worker',
@@ -412,6 +460,9 @@ export const CROSS_TENANT_ROUTES: Readonly<Record<string, CrossTenantRow>> = {
   [`POST ${SCHEDULES_PREFIX}/:scheduleId/resume`]: { guard: 'actor-or-admin' },
   [`PUT ${SCHEDULES_PREFIX}/:scheduleId/agent-version`]: { guard: 'owner', body: () => ({ agentVersion: 'latest' }) },
   [`POST ${SCHEDULES_PREFIX}/:scheduleId/run`]: { guard: 'owner', headers: () => ({ 'idempotency-key': 'qa26-run-now' }) },
+  // ADR-SCH-03 D4: an edit and a skip are the owner's alone.
+  [`PATCH ${SCHEDULES_PREFIX}/:scheduleId`]: { guard: 'owner', body: () => ({ revision: 0, name: 'qa26' }) },
+  [`POST ${SCHEDULES_PREFIX}/:scheduleId/skip`]: { guard: 'owner', body: () => ({}) },
   [`POST ${PUBLICATIONS_PREFIX}/`]: {
     guard: 'relay',
     body: () => ({ containerKind: 'kb', containerId: 'kb-qa26', audience: { userIds: [], teamIds: [], org: true }, access: 'full' }),
@@ -440,6 +491,7 @@ export const CROSS_TENANT_ROUTES: Readonly<Record<string, CrossTenantRow>> = {
   // MEMSW: the caller's own memory switch; the path names no one else's.
   [`GET ${MEMORIES_PREFIX}/preference`]: { guard: 'caller' },
   [`PUT ${MEMORIES_PREFIX}/preference`]: { guard: 'caller', body: () => ({ remember: false }) },
+  [`GET ${MEMORIES_PREFIX}/:memoryId`]: { guard: 'owner' },
   [`PATCH ${MEMORIES_PREFIX}/:memoryId`]: { guard: 'owner', body: () => ({ content: 'qa26 overwritten memory' }) },
   [`DELETE ${MEMORIES_PREFIX}/:memoryId`]: { guard: 'owner' },
   [`POST ${MEMORIES_PREFIX}/:memoryId/review`]: { guard: 'owner', body: () => ({ decision: 'accepted' }) },

@@ -40,6 +40,8 @@ from app.connectors.core.registry.connector_registry import (
 def _make_container():
     container = MagicMock()
     container.logger.return_value = MagicMock()
+    # A licence is in force.
+    container.config_service.return_value.get_config = AsyncMock(return_value={"allowed": True})
     return container
 
 

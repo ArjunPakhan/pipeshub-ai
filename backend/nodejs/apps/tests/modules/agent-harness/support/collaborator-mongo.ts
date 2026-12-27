@@ -6,6 +6,7 @@
 import { Types } from 'mongoose';
 import { ChatSession } from '../../../../src/modules/enterprise_search/schema/chat.session.schema';
 import { ChatSessionMessage } from '../../../../src/modules/enterprise_search/schema/chat.session.message.schema';
+import { HarnessChatSessionRepository } from '../../../../src/libs/repositories/agent-harness/chat-session-repository/mongo';
 import { HarnessSessionRoles } from '../../../../src/libs/repositories/agent-harness/session-roles/mongo';
 import { MongoRunAdmissionStore } from '../../../../src/libs/repositories/agent-harness/run-admission-store/mongo';
 import { StoreClock } from '../../../../src/modules/agent-harness/domain/execution';
@@ -35,12 +36,19 @@ export const mongoCollaboratorBackend = (
     ...base,
     admissionStore: base.admissionStore as MongoRunAdmissionStore,
     roles: new HarnessSessionRoles(),
+    chats: new HarnessChatSessionRepository(),
     share: (_orgId, sessionId, userId, accessLevel) =>
       shareConversation(sessionId, userId, accessLevel),
     unshare: async (_orgId, sessionId, userId) => {
       await ChatSession.updateOne(
         { _id: sessionId },
         { $pull: { sharedWith: { userId: new Types.ObjectId(userId) } } },
+      );
+    },
+    openToProject: async (_orgId, sessionId) => {
+      await ChatSession.updateOne(
+        { _id: sessionId },
+        { $set: { projectId: new Types.ObjectId(), projectVisibility: 'project' } },
       );
     },
     messages: async (sessionId) =>

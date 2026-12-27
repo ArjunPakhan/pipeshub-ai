@@ -2,18 +2,24 @@
 // ready/stop/status/health contract, a service dying, a failed step, a crashed launcher's leftovers, and no process left after a stop.
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { relative } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { layout, loadSecrets } from "../src/config.ts";
+import { PY_SERVICES, layout, loadSecrets } from "../src/config.ts";
 import { alive as aliveFn, health, procIdentity, startDetached, startPostgres, stopPostgres } from "../src/launcher.ts";
+
+// The runner's own proxy and CA settings must not reach the launchers these tests start.
+for (const k of Object.keys(process.env)) if (/^(PIPESHUB_.*|(HTTPS?|ALL|NO)_PROXY)$/i.test(k) || /CA_(CERTS?|BUNDLE)|SSL_CERT|SSL_ROOTS/.test(k)) delete process.env[k];
 
 const root = mkdtempSync(join(tmpdir(), "psh-fake-"));
 const main = join(import.meta.dirname, "..", "src", "main.ts"), fakeApi = join(import.meta.dirname, "fake-api.mjs");
 const sh = (path: string, body: string) => { mkdirSync(join(path, ".."), { recursive: true }); writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// A service's stop: appends "<name> term" to $HOME/stops, takes $HOME/drain-<name> seconds (none by default), appends "<name> exit".
+// With $HOME/worker-<name>, a worker in the service's group outlives its leader by that many seconds, then appends "<name> worker exit".
+const DRAIN = `trap 'echo "$name term" >> "$HOME/stops"; sleep "$(cat "$HOME/drain-$name" 2>/dev/null || echo 0)"; echo "$name exit" >> "$HOME/stops"; exit 0' TERM`;
 
 function fakeBundle(): string {
   const b = mkdtempSync(join(root, "bundle-"));
@@ -34,16 +40,27 @@ if [ "$a" = start ]; then grep -q "^listen_addresses = '127.0.0.1'" "$d/launcher
   // Each step and service records its arguments and environment, so the test can check who got which credential.
   sh(join(b, "py/bin/python3"), `case "$*" in *fcntl*) exec python3 "$@";; esac
 name=$(echo "$*" | sed -n 's/.*-m \\([a-z_.]*\\).*/\\1/p'); name=\${name:-createdb}
+case "$*" in *app.*_main*) ${DRAIN};; esac
 env > "$HOME/env-$name"; echo "$name" >> "$HOME/order"
+# The proxy settings helper: fails as the real one does, or prints what the test left for it. With suspend-helper it stops
+# itself, as a suspended process would: SIGTERM does not reach it.
+if [ "$name" = app.utils.outbound_proxy ]; then
+  [ -f "${b}/suspend-helper" ] && { trap "" TERM; echo $$ > "${b}/helper-pid"; kill -STOP $$; }
+  [ -f "${b}/outbound-warning" ] && cat "${b}/outbound-warning" >&2
+  [ -f "${b}/outbound-error" ] && { cat "${b}/outbound-error" >&2; exit 1; }
+  cat "${b}/outbound-out"; exit 0
+fi
 [ "$name" = createdb ] && [ -f "${b}/slow-createdb" ] && sleep 30
 while [ "$name" = createdb ] && [ -f "${b}/hold-createdb" ]; do sleep 0.1; done
 case "$*" in
-  *app.*_main*) [ -f "$HOME/die-$name" ] && { sleep 1; exit 7; }; [ -f "$HOME/fork-$name" ] && { sleep 600 & wait; exit 0; }; exec sleep 600;;
-  *db.maintain*) exec sleep 600;;
+  *app.*_main*) [ -f "$HOME/die-$name" ] && { sleep 1; exit 7; }; [ -f "$HOME/fork-$name" ] && { sleep 600 & wait; exit 0; }
+    [ -f "$HOME/worker-$name" ] && (trap 'sleep "$(cat "$HOME/worker-$name")"; echo "$name worker exit" >> "$HOME/stops"; exit 0' TERM; sleep 600 & wait) &
+    sleep 600 & wait; exit 0;;
+  *db.maintain*) echo "$*" >> "$HOME/maintain"; exec sleep 600;;
   *db.bootstrap_roles*) [ -n "$PG_BACKUP_PASSWORD" ] || exit 2;;
 esac
 exit 0`);
-  sh(join(b, "node/bin/node"), `exec "${process.execPath}" "${fakeApi}"`);
+  sh(join(b, "node/bin/node"), `name=node; ${DRAIN}; env > "$HOME/env-node"; "${process.execPath}" "${fakeApi}" & wait; exit 0`);
   for (const d of ["app/python", "app/backend"]) mkdirSync(join(b, d), { recursive: true });
   return b;
 }
@@ -51,10 +68,21 @@ exit 0`);
 const live: ChildProcess[] = [];
 /** Every bundle and data folder a test started, so teardown stops each deployment (detached ones too) before deleting it. */
 const deployments = new Map<string, string>();
+// A block of ports no other process holds. Fixed bases collided when two runs shared a host, so the kernel is asked: each port of the
+// block is bound (all interfaces) and released in a child, since a listener of this process would need an async caller.
+const PORT_BLOCK = 20;
 let nextBase = 54800;
+function freePortBase(from: number): number {
+  const probe = `const net = require("node:net"); const [from, size] = process.argv.slice(1).map(Number);
+    const free = (port) => new Promise((ok) => { const s = net.createServer(); s.once("error", () => ok(false)); s.listen(port, () => s.close(() => ok(true))); });
+    (async () => { for (let base = from; base + size < 65000; base += size) { let all = true; for (let i = 0; i <= size && all; i++) all = await free(base + i); if (all) { console.log(base); return; } } process.exit(1); })();`;
+  const r = spawnSync(process.execPath, ["-e", probe, String(from), String(PORT_BLOCK)], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`no free block of ${PORT_BLOCK} ports from ${from}: ${r.stderr}`);
+  return Number(r.stdout.trim());
+}
 function launch(b: string, d: string, ...args: string[]) {
   deployments.set(d, b);
-  const p = spawn(process.execPath, [main, ...args, "--bundle", b, "--data-dir", d, "--port-base", String(nextBase += 20), "--json"], { stdio: ["ignore", "pipe", "pipe"], cwd: root });
+  const p = spawn(process.execPath, [main, ...args, "--bundle", b, "--data-dir", d, "--port-base", String(nextBase = freePortBase(nextBase + PORT_BLOCK)), "--json"], { stdio: ["ignore", "pipe", "pipe"], cwd: root });
   live.push(p);
   const events: Record<string, any>[] = [];
   let buf = "";
@@ -83,7 +111,7 @@ const untilFile = async (f: string, ms = 20000) => { const end = Date.now() + ms
 const envOf = (d: string, name: string) => Object.fromEntries(readFileSync(join(d, "home", `env-${name}`), "utf8").trim().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
 
 after(() => {
-  for (const [d, b] of deployments) spawnSync(process.execPath, [main, "stop", "--bundle", b, "--data-dir", d], { cwd: root, timeout: 60_000, stdio: "ignore" });
+  for (const [d, b] of deployments) spawnSync(process.execPath, [main, "stop", "--bundle", b, "--data-dir", d], { cwd: root, timeout: 120_000, stdio: "ignore" });
   for (const p of live) try { p.kill("SIGKILL"); } catch { /* gone */ }
   rmSync(root, { recursive: true, force: true });
 });
@@ -184,7 +212,9 @@ describe("launcher", () => {
     assert.equal(ready.url, `http://127.0.0.1:${ready.ports.api}`);
     const order = readFileSync(join(d, "home", "order"), "utf8").trim().split("\n");
     assert.deepEqual(order.slice(0, 3), ["createdb", "db.bootstrap_roles", "db.migrate"]);
-    assert.deepEqual(order.slice(3).sort(), ["app.connectors_main", "app.docling_main", "app.embedding_main", "app.indexing_main", "app.query_main", "db.maintain", "db.maintain"].sort());
+    assert.deepEqual(order.slice(3).sort(), ["app.connectors_main", "app.docling_main", "app.embedding_main", "app.indexing_main", "app.query_main", "db.maintain", "db.maintain", "db.maintain"].sort());
+    const maintain = readFileSync(join(d, "home", "maintain"), "utf8").trim().split("\n").map((l) => l.replace(/^.*-m db\.maintain /, "")).sort();
+    assert.deepEqual(maintain, ["fold --watch", "placement --watch", "upkeep --watch"]);
     // each service runs as its own login on its own loopback port; the administrator password reaches only createdb and the role bootstrap
     const secrets = JSON.parse(readFileSync(join(d, "secrets.json"), "utf8"));
     assert.equal(statSync(join(d, "secrets.json")).mode & 0o777, 0o600);
@@ -205,7 +235,7 @@ describe("launcher", () => {
     assert.equal(st.code, 0);
     assert.equal(st.out.phase, "ready");
     const pids = Object.values(st.out.services as Record<string, { pid: number }>).map((s) => s.pid);
-    assert.equal(pids.length, 8);
+    assert.equal(pids.length, 9);
     const h = await cli(b, d, "health");
     assert.equal(h.code, 0);
     assert.equal(h.out.healthy, true);
@@ -695,5 +725,141 @@ describe("launcher", () => {
     assert.equal(r.code, 0, JSON.stringify(r.out));
     assert.equal(await w.exited, 0);
     assert.ok(!w.events.some((e) => e.event === "ready"), "the start went on to ready after stop");
+  });
+});
+
+describe("stop order", () => {
+  /** Starts with the given drain-/worker- files (seconds), stops with SIGTERM once every service can record it, and returns the stops lines in order, with the time after the SIGTERM each was first seen. */
+  async function stopAfterReady(dir: string, files: Record<string, number>) {
+    const b = fakeBundle(), d = join(root, dir), home = join(d, "home"), stops = join(home, "stops");
+    mkdirSync(home, { recursive: true });
+    for (const [name, s] of Object.entries(files)) writeFileSync(join(home, name), String(s));
+    const l = launch(b, d, "start");
+    await l.until("ready");
+    // a stand-in writes its env file after arming its TERM trap
+    for (const svc of PY_SERVICES) await untilFile(join(home, `env-app.${svc}_main`));
+    const lines = () => (existsSync(stops) ? readFileSync(stops, "utf8").split("\n").filter(Boolean) : []);
+    const t0 = Date.now(), seen = new Map<string, number>();
+    l.p.kill("SIGTERM");
+    let done = false; void l.exited.then(() => { done = true; });
+    while (!done) { for (const x of lines()) if (!seen.has(x)) seen.set(x, (Date.now() - t0) / 1000); await sleep(100); }
+    return { b, code: await l.exited, lines: lines(), seen, total: (Date.now() - t0) / 1000 };
+  }
+
+  test("query and indexing stop first (their whole group), the connector after them, then Node and the rest, each waited for", async () => {
+    const { code, lines } = await stopAfterReady("data stoporder", { "worker-app.indexing_main": 2, "drain-app.query_main": 1, "drain-app.connectors_main": 1, "drain-node": 1 });
+    assert.equal(code, 0);
+    const at = (line: string) => { const i = lines.indexOf(line); assert.ok(i >= 0, `${line} missing: ${lines.join(", ")}`); return i; };
+    assert.ok(at("app.connectors_main term") > at("app.indexing_main exit"), lines.join(", "));
+    assert.ok(at("app.connectors_main term") > at("app.query_main exit"), lines.join(", "));
+    assert.ok(at("app.connectors_main term") > at("app.indexing_main worker exit"), lines.join(", "));
+    assert.ok(at("node term") > at("app.connectors_main exit"), lines.join(", "));
+    at("node exit"); // the late group's stop is waited for, not cut short by the kill
+  });
+
+  test("one deadline for both drain groups: a hung indexing and connector hold Node about 40 s, not 80 s or 0 s", async () => {
+    const { b, code, seen, total } = await stopAfterReady("data stopdeadline", { "drain-app.indexing_main": 600, "drain-app.connectors_main": 600, "drain-node": 1 });
+    assert.equal(code, 0);
+    const node = seen.get("node term"), connector = seen.get("app.connectors_main term");
+    assert.ok(node !== undefined && node >= 38 && node < 46, `Node signalled at ${node} s`);
+    assert.ok(connector !== undefined && connector >= 38, `connector signalled at ${connector} s`);
+    assert.ok(seen.has("node exit"), "Node's stop was cut short: the late group has its own wait, not what is left of the drain's");
+    assert.ok(total < 60, `stop took ${total} s`);
+    for (const svc of ["indexing", "connectors"]) assert.equal(spawnSync("pgrep", ["-f", `${b}/py/bin/python3 -m app.${svc}_main`]).status, 1, `${svc} still running`);
+  });
+});
+
+/** `start` with *env* added to the launcher's environment (the child inherits it when it is spawned). */
+function launchWith(env: Record<string, string>, b: string, d: string) {
+  const saved = { ...process.env };
+  Object.assign(process.env, env);
+  try {
+    const l = launch(b, d, "start");
+    let err = "";
+    l.p.stderr!.on("data", (chunk) => (err += chunk));
+    return { ...l, stderr: () => err };
+  } finally {
+    for (const k of Object.keys(env)) if (k in saved) process.env[k] = saved[k]; else delete process.env[k];
+  }
+}
+
+describe("proxy and private CA", () => {
+  const PROCESSES = [...PY_SERVICES.map((s) => `app.${s}_main`), "db.maintain", "node"];
+  const settings = { PIPESHUB_HTTPS_PROXY: "http://u:hunter2@proxy.test:3128", PIPESHUB_NO_PROXY: ".corp.test", PIPESHUB_CA_CERT_FILE: "ca.pem" };
+
+  test("every process gets the settings and what the helper works out from them, and nothing else", async () => {
+    const b = fakeBundle(), d = mkdtempSync(join(root, "data-"));
+    writeFileSync(join(b, "outbound-out"), "NODE_USE_ENV_PROXY=1\nNO_PROXY=.corp.test,127.0.0.1\nSSL_CERT_FILE=/tmp/merged.pem\nLD_PRELOAD=/evil.so\n");
+    const l = launchWith({ ...settings, UNRELATED_SECRET: "x" }, b, d);
+    await l.until("ready");
+    for (const name of PROCESSES) {
+      await untilFile(join(d, "home", `env-${name}`));
+      const env = envOf(d, name);
+      assert.equal(env.PIPESHUB_HTTPS_PROXY, settings.PIPESHUB_HTTPS_PROXY, name);
+      assert.equal(env.PIPESHUB_NO_PROXY, ".corp.test", name);
+      assert.equal(env.NODE_USE_ENV_PROXY, "1", name);
+      assert.equal(env.NO_PROXY, ".corp.test,127.0.0.1", name);
+      assert.equal(env.SSL_CERT_FILE, "/tmp/merged.pem", name);
+      assert.equal(env.PIPESHUB_CA_CERT_FILE, join(realpathSync(root), "ca.pem"), `${name}: the processes run in other folders`);
+      assert.equal(env.UNRELATED_SECRET, undefined, name);
+      assert.equal(env.LD_PRELOAD, undefined, name);
+    }
+    for (const step of ["createdb", "db.migrate"]) assert.equal(envOf(d, step).PIPESHUB_HTTPS_PROXY, undefined, step);
+    l.p.kill("SIGTERM"); await l.exited;
+    assert.ok(!(JSON.stringify(l.events) + l.stderr()).includes("hunter2"));
+  });
+
+  test("an unusable value stops the start with the helper's message, before there is a database", async () => {
+    const b = fakeBundle(), d = mkdtempSync(join(root, "data-"));
+    writeFileSync(join(b, "outbound-error"), "Traceback (most recent call last):\n  File \"x\", line 1\nValueError: PIPESHUB_HTTPS_PROXY must be a proxy URL\n");
+    const l = launchWith(settings, b, d);
+    const error = await l.until("error");
+    assert.equal(error.code, "start_failed");
+    assert.match(error.message, /PIPESHUB_HTTPS_PROXY must be a proxy URL/);
+    assert.ok(!error.message.includes("Traceback") && !error.message.includes("hunter2"), error.message);
+    assert.equal(await l.exited, 1);
+    assert.ok(!existsSync(join(b, "initdb-calls")));
+  });
+
+  test("standard proxy variables alone are not passed on, and the start says so", async () => {
+    const b = fakeBundle(), d = mkdtempSync(join(root, "data-"));
+    const l = launchWith({ HTTPS_PROXY: "http://u:hunter2@proxy.test:3128" }, b, d);
+    await l.until("ready");
+    await untilFile(join(d, "home", "env-app.query_main"));
+    const env = envOf(d, "app.query_main");
+    assert.equal(env.HTTPS_PROXY, undefined);
+    assert.equal(env.NODE_USE_ENV_PROXY, undefined);
+    assert.ok(!existsSync(join(d, "home", "env-app.utils.outbound_proxy")));
+    l.p.kill("SIGTERM"); await l.exited;
+    assert.match(l.stderr(), /HTTPS_PROXY .*PIPESHUB_HTTPS_PROXY/);
+    assert.ok(!l.stderr().includes("hunter2"));
+  });
+});
+
+describe("proxy settings helper", () => {
+  const settings = { PIPESHUB_HTTPS_PROXY: "http://proxy.test:3128" };
+
+  test("a stop ends a helper that does not answer SIGTERM", async () => {
+    const b = fakeBundle(), d = mkdtempSync(join(root, "data-"));
+    writeFileSync(join(b, "suspend-helper"), "");
+    const l = launchWith(settings, b, d);
+    await untilFile(join(b, "helper-pid"));
+    const helper = Number(readFileSync(join(b, "helper-pid"), "utf8"));
+    const asked = Date.now();
+    assert.equal((await cli(b, d, "stop")).code, 0);
+    assert.equal(await l.exited, 0);
+    assert.ok(Date.now() - asked < 25_000, "the stop waited for the helper's own time limit, or longer");
+    assert.ok(!alive(helper), "the helper is still there");
+  });
+
+  test("its warnings reach the launcher's stderr", async () => {
+    const b = fakeBundle(), d = mkdtempSync(join(root, "data-"));
+    writeFileSync(join(b, "outbound-out"), "NODE_USE_ENV_PROXY=1\n");
+    writeFileSync(join(b, "outbound-warning"), "HTTP_PROXY is ignored: it is not a proxy URL every client can use.\n");
+    const l = launchWith(settings, b, d);
+    await l.until("ready");
+    l.p.kill("SIGTERM"); await l.exited;
+    assert.match(l.stderr(), /HTTP_PROXY is ignored/);
+    assert.ok(!readdirSync(join(d, "logs")).includes("outbound_proxy.log"), "its output holds the proxy password");
   });
 });

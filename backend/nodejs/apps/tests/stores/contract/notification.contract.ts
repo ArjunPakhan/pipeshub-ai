@@ -6,6 +6,7 @@ import { expect } from 'chai';
 import type {
   NewNotification,
   NotificationRepository,
+  NotificationRow,
 } from '../../../src/libs/repositories/notification';
 
 export interface NotificationFixture {
@@ -45,6 +46,66 @@ export function describeNotificationContract(fx: NotificationFixture): void {
     expect(JSON.parse(JSON.stringify(rows[0])).assignedTo).to.equal(a);
   });
 
+  it('invalidPaths names the fields this store would refuse, and nothing for a valid row', async () => {
+    const org = fx.newId();
+    const user = fx.newId();
+    expect(await repo.invalidPaths(mk(org, user, { severity: 'info', originService: 'AI Service' }))).to.deep.equal([]);
+    expect(
+      (
+        await repo.invalidPaths(
+          mk(org, 'not-an-id', {
+            type: '',
+            severity: 'loud',
+            status: 'gone',
+            originService: 'Elsewhere',
+            visibleAt: 'never',
+          }),
+        )
+      ).sort(),
+    ).to.deep.equal(['assignedTo', 'originService', 'severity', 'status', 'type', 'visibleAt']);
+  });
+
+  it('onlySources: of the notices about a source, only those of the named ones are read or changed', async () => {
+    const [org, me] = [fx.newId(), fx.newId()];
+    const about = (type: string, connectorId?: string, originService?: string): NewNotification =>
+      mk(org, me, { type, ...(originService && { originService }), ...(connectorId && { payload: { connectorId } }) });
+    const inside = await repo.insertMany([
+      about('CONNECTOR_SYNC_ERROR', 'in', 'Connector Service'),
+      about('collection.shared', 'in'),
+      about('chatShared', undefined, 'AI Service'),
+      about('team.memberAdded'),
+    ]);
+    const outside = await repo.insertMany([
+      about('CONNECTOR_SYNC_ERROR', 'out', 'Connector Service'),
+      about('CONNECTOR_DELETED', undefined, 'Connector Service'),
+      about('CONNECTOR_INFO', 'out'),
+      about('OAUTH_APP_DELETED', undefined, 'Connector Service'),
+      about('collection.shared', 'out'),
+      about('collection.deleted'),
+      about('a_new_kind', undefined, 'Indexing Service'),
+    ]);
+    const all = { orgId: org, userId: me };
+    const limited = { ...all, onlySources: ['in'] };
+    const idsOf = (rows: NotificationRow[]) => rows.map((r) => r._id).sort();
+
+    expect(idsOf(await repo.list(limited, { status: null, limit: 50 }))).to.deep.equal(idsOf(inside));
+    expect(await repo.counts(limited)).to.deep.equal({ unread: 4, read: 0, archived: 0 });
+    // a limit that names no source leaves only the notices about none
+    expect(idsOf(await repo.list({ ...all, onlySources: [] }, { status: 'unread', limit: 50 }))).to.deep.equal(idsOf(inside.slice(2)));
+    expect(await repo.counts({ ...limited, hideChatNotices: true })).to.include({ unread: 4 });
+
+    for (const { _id } of outside) {
+      expect(await repo.setStatus(limited, _id, 'read')).to.equal(null);
+      expect(await repo.unarchive(limited, _id)).to.equal(null);
+      expect(await repo.softDelete(limited, _id)).to.equal(null);
+    }
+    expect((await repo.setStatus(limited, inside[0]!._id, 'archived'))?.status).to.equal('archived');
+    expect((await repo.unarchive(limited, inside[0]!._id))?.status).to.equal('read');
+    expect(await repo.markAllRead(limited)).to.equal(3);
+    expect(await repo.counts(all)).to.deep.equal({ unread: 7, read: 4, archived: 0 });
+    expect((await repo.softDelete(limited, inside[1]!._id))?._id).to.equal(inside[1]!._id);
+  });
+
   it('insert stores one row and returns it with string ids', async () => {
     const org = fx.newId();
     const user = fx.newId();
@@ -53,6 +114,82 @@ export function describeNotificationContract(fx: NotificationFixture): void {
     expect(row).to.include({ orgId: org, assignedTo: user, status: 'unread' });
     expect(row.payload).to.deep.equal({ y: 2 });
     expect(JSON.parse(JSON.stringify(row)).assignedTo).to.equal(user);
+  });
+
+  it('insertNew stores a batch and skips each row whose recipient already has its dedupeKey', async () => {
+    const org = fx.newId();
+    const [a, b] = [fx.newId(), fx.newId()];
+    const batch = [mk(org, a, { dedupeKey: 'k1' }), mk(org, b, { dedupeKey: 'k1' }), mk(org, a)];
+    const first = await repo.insertNew(batch);
+    expect(first.inserted.map((r) => r.assignedTo)).to.deep.equal([a, b, a]);
+    expect(first.inserted[0]?.dedupeKey).to.equal('k1');
+    expect(first.inserted[0]?._id).to.match(HEX);
+    expect(first).to.include({ duplicates: 0 });
+    expect(first.refused).to.deep.equal([]);
+    const again = await repo.insertNew(batch);
+    expect(again.inserted.map((r) => [r.assignedTo, r.dedupeKey])).to.deep.equal([[a, undefined]]);
+    expect(again).to.include({ duplicates: 2 });
+    expect((await repo.counts({ orgId: org, userId: a })).unread).to.equal(3);
+    expect((await repo.counts({ orgId: org, userId: b })).unread).to.equal(1);
+  });
+
+  it('insertNew stores a key named twice in one call once', async () => {
+    const org = fx.newId();
+    const me = fx.newId();
+    const out = await repo.insertNew([mk(org, me, { dedupeKey: 'k2', title: 'first' }), mk(org, me, { dedupeKey: 'k2' })]);
+    expect(out.inserted.map((r) => r.title)).to.deep.equal(['first']);
+    expect(out.duplicates).to.equal(1);
+  });
+
+  it('insertNew of the same key at once stores it once', async () => {
+    const org = fx.newId();
+    const me = fx.newId();
+    const runs = await Promise.all(Array.from({ length: 4 }, () => repo.insertNew([mk(org, me, { dedupeKey: 'k3' })])));
+    expect(runs.reduce((n, r) => n + r.inserted.length, 0)).to.equal(1);
+    expect(runs.reduce((n, r) => n + r.duplicates, 0)).to.equal(3);
+  });
+
+  it('a deleted notification still holds its key; deleteByIds frees it', async () => {
+    const org = fx.newId();
+    const me = fx.newId();
+    const scope = { orgId: org, userId: me };
+    const [row] = (await repo.insertNew([mk(org, me, { dedupeKey: 'k4' })])).inserted as [NotificationRow];
+    await repo.softDelete(scope, row._id);
+    expect(await repo.insertNew([mk(org, me, { dedupeKey: 'k4' })])).to.include({ duplicates: 1 });
+    expect(await repo.deleteByIds(org, [row._id])).to.equal(1);
+    expect((await repo.insertNew([mk(org, me, { dedupeKey: 'k4' })])).inserted).to.have.length(1);
+  });
+
+  it('insertNew with no rows stores nothing', async () => {
+    expect(await repo.insertNew([])).to.deep.equal({ inserted: [], duplicates: 0, refused: [] });
+  });
+
+  it('deleteByIds removes only the org\'s rows with those ids and reports how many', async () => {
+    const org = fx.newId();
+    const me = fx.newId();
+    const [x, y] = (await repo.insertMany([mk(org, me), mk(org, me)])) as [NotificationRow, NotificationRow];
+    const other = fx.newId();
+    const [z] = (await repo.insertMany([mk(other, me)])) as [NotificationRow];
+    expect(await repo.deleteByIds(org, [x._id, z._id])).to.equal(1);
+    expect((await repo.list({ orgId: org, userId: me }, { status: null, limit: 10 })).map((r) => r._id)).to.deep.equal([y._id]);
+    expect((await repo.counts({ orgId: other, userId: me })).unread).to.equal(1);
+    expect(await repo.deleteByIds(org, [x._id])).to.equal(0);
+    expect(await repo.deleteByIds(org, [])).to.equal(0);
+  });
+
+  it('insertNew counts a row that names an _id the org already has, or one an earlier row of the call names, as delivered before', async () => {
+    const org = fx.newId();
+    const me = fx.newId();
+    const [id, fresh] = [fx.newId(), fx.newId()];
+    await repo.insertMany([mk(org, me, { _id: id, title: 'first' })]);
+    const out = await repo.insertNew([
+      mk(org, me, { _id: id, title: 'again' }),
+      mk(org, me, { _id: fresh, title: 'new' }),
+      mk(org, me, { _id: fresh, title: 'twice' }),
+    ]);
+    expect(out.inserted.map((r) => [r._id, r.title])).to.deep.equal([[fresh, 'new']]);
+    expect(out.duplicates).to.equal(2);
+    expect((await repo.counts({ orgId: org, userId: me })).unread).to.equal(2);
   });
 
   it('list is newest first, only the user\'s, in the org, and never archived or deleted ones by default', async () => {
@@ -138,6 +275,32 @@ export function describeNotificationContract(fx: NotificationFixture): void {
     expect(await repo.markAllRead({ orgId: org, userId: me })).to.equal(0);
     expect(await repo.counts({ orgId: org, userId: me })).to.deep.equal({ unread: 0, read: 2, archived: 1 });
     expect((await repo.counts({ orgId: org, userId: other })).unread).to.equal(1);
+  });
+
+  it('withoutRuns: notices of runs and workflows, stored before or after, are neither listed, counted nor changed; the rest are', async () => {
+    const org = fx.newId();
+    const me = fx.newId();
+    const all = { orgId: org, userId: me };
+    const without = { ...all, withoutRuns: true };
+    const types = ['AGENT_RUN_FINISHED', 'AGENT_RUN_NOT_FINISHED', 'AGENT_SCHEDULE_RUN_ENDED', 'AGENT_SCHEDULE_FIRING_REFUSED', 'AGENT_SCHEDULE_APPROVAL_WAITING', 'AGENT_SOMETHING_NEW', 'ARTIFACT_SHARED'];
+    const runs = await repo.insertMany(types.map((type) => mk(org, me, { type })));
+    const archivedRun = await repo.insert(mk(org, me, { type: 'AGENT_RUN_FINISHED', status: 'archived' }));
+    const [share, chat, near] = await repo.insertMany([mk(org, me, { type: 'chatShared' }), mk(org, me, { type: 'chat.mention' }), mk(org, me, { type: 'agent.shared' })]);
+
+    const listed = async (scope: typeof without & { hideChatNotices?: boolean }) =>
+      (await repo.list(scope, { status: null, limit: 20 })).map((r) => r._id).sort();
+    expect(await listed(without)).to.deep.equal([share!._id, chat!._id, near!._id].sort());
+    expect(await listed({ ...without, hideChatNotices: true })).to.deep.equal([share!._id, near!._id].sort());
+    expect(await repo.list(without, { status: 'archived', limit: 20 })).to.deep.equal([]);
+    expect(await repo.counts(without)).to.deep.equal({ unread: 3, read: 0, archived: 0 });
+    for (const { _id } of runs) {
+      expect(await repo.setStatus(without, _id, 'read')).to.equal(null);
+      expect(await repo.softDelete(without, _id)).to.equal(null);
+    }
+    expect(await repo.unarchive(without, archivedRun._id)).to.equal(null);
+    expect(await repo.markAllRead(without)).to.equal(3);
+    expect(await repo.counts(all)).to.deep.equal({ unread: types.length, read: 3, archived: 1 });
+    expect(await repo.list(all, { status: null, limit: 20 })).to.have.length(types.length + 3);
   });
 
   it('setStatus changes one row and returns it as updated; archived rows are not reachable', async () => {
@@ -314,6 +477,19 @@ export function describeNotificationContract(fx: NotificationFixture): void {
       expect((await repo.list(scope, { status: null, limit: 10 })).map((r) => r._id)).to.have.members([plain._id, later._id]);
       expect(await repo.counts(scope)).to.deep.equal({ unread: 1, read: 1, archived: 0 });
       expect(await repo.markAllRead(scope)).to.equal(1);
+    });
+
+    it('insertNew stores a scheduled row hidden until its time, and the row holds its key while it waits', async () => {
+      const org = fx.newId();
+      const me = fx.newId();
+      const scope = { orgId: org, userId: me };
+      const first = await repo.insertNew([mk(org, me, { dedupeKey: 'k5', visibleAt: ahead(HOLD_MS) })]);
+      expect(first.inserted).to.have.length(1);
+      expect(first.inserted[0]?.visibleAt).to.be.instanceOf(Date);
+      expect(await repo.list(scope, { status: null, limit: 10 })).to.deep.equal([]);
+      expect(await repo.insertNew([mk(org, me, { dedupeKey: 'k5' })])).to.include({ duplicates: 1 });
+      await sleep(HOLD_MS + 150);
+      expect((await repo.list(scope, { status: null, limit: 10 })).map((r) => r.dedupeKey)).to.deep.equal(['k5']);
     });
 
     it('a row that is not yet visible is not found by id: setStatus, unarchive and softDelete answer null, and change nothing', async () => {

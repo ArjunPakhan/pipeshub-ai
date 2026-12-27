@@ -3,6 +3,7 @@ import {
   S3StorageConfig,
   AzureBlobStorageConfig,
   LocalStorageConfig,
+  GcsStorageConfig,
 } from './config/storage.config';
 import AmazonS3Adapter from './providers/s3.provider';
 import LocalStorageAdapter from './providers/local-storage.provider';
@@ -12,6 +13,7 @@ import { storageTypes } from '../configuration_manager/constants/constants';
 import { Logger } from '../../libs/services/logger.service';
 import { parseKvObject } from '../../libs/utils/kv-object.utils';
 import AzureBlobStorageAdapter from './providers/azure.provider';
+import GoogleCloudStorageAdapter from './providers/gcs.provider';
 import { StorageServiceAdapter } from './adapter/base-storage.adapter';
 import { DefaultStorageConfig } from '../tokens_manager/services/cm.service';
 const logger = Logger.getInstance({ service: 'StorageService' });
@@ -24,7 +26,10 @@ export class StorageService {
     @inject('KeyValueStoreService')
     private readonly keyValueStoreService: KeyValueStoreService,
     private readonly config:
-      S3StorageConfig | AzureBlobStorageConfig | LocalStorageConfig,
+      | S3StorageConfig
+      | AzureBlobStorageConfig
+      | GcsStorageConfig
+      | LocalStorageConfig,
     private readonly defaultConfig: DefaultStorageConfig,
     // A caller that has already resolved the storage type passes it, so the
     // adapter matches what that caller resolved instead of a second read.
@@ -34,13 +39,16 @@ export class StorageService {
   public async initialize(): Promise<void> {
     if (!this.isInitialized) {
       let storageType = this.storageType;
-      if (storageType === undefined) {
+      if (!storageType) {
         const storageConfig =
           (await this.keyValueStoreService.get<string>(storageEtcdPaths)) ||
           '{}';
-        ({ storageType } = parseKvObject(storageConfig) || storageTypes.LOCAL);
+        ({ storageType } = parseKvObject(storageConfig));
       }
-      this.adapter = await this.initializeStorageAdapter(storageType as string);
+      // No saved type means local, the documented default.
+      this.adapter = await this.initializeStorageAdapter(
+        storageType || storageTypes.LOCAL,
+      );
       this.isInitialized = true;
     }
   }
@@ -54,6 +62,10 @@ export class StorageService {
       case 'azureBlob':
         return new StorageServiceAdapter(
           new AzureBlobStorageAdapter(this.extractAzureBlobCredentials()),
+        );
+      case 'gcs':
+        return new StorageServiceAdapter(
+          new GoogleCloudStorageAdapter(this.extractGcsCredentials()),
         );
       case 'local': {
         const local = new LocalStorageAdapter(
@@ -94,6 +106,16 @@ export class StorageService {
       containerName: configuration.containerName,
       endpointProtocol: configuration.endpointProtocol,
       endpointSuffix: configuration.endpointSuffix,
+      authMethod: configuration.authMethod,
+    };
+  }
+
+  private extractGcsCredentials(): Partial<GcsStorageConfig> {
+    const configuration = this.config as Partial<GcsStorageConfig>;
+    return {
+      bucketName: configuration.bucketName,
+      authMethod: configuration.authMethod,
+      serviceAccountKey: configuration.serviceAccountKey,
     };
   }
 

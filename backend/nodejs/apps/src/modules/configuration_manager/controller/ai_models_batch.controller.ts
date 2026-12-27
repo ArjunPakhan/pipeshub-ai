@@ -29,6 +29,7 @@ import {
 } from '../services/aiModelsConfig.repository';
 import { AIModelConfiguration, AIModelsConfig } from '../types/ai-models.types';
 import { handleBackendError } from '../../../libs/errors/backend-error';
+import { BadRequestError } from '../../../libs/errors/http.errors';
 import {
   AI_PUBLIC_CONFIG_KEYS,
   mergeAiModelCredentials,
@@ -44,7 +45,18 @@ import {
   type AiModelsSave,
   type AiModelsSaver,
 } from '../utils/ai-models-save';
+import {
+  KEYLESS_TAKES_NO_KEY,
+  sendsUnusedSecret,
+  signsInWithServerIdentity,
+  withoutUnusedSecret,
+} from '../utils/model-sign-in';
 import { EXTRA_AI_PUBLIC_CONFIG_KEYS } from '../../../edition';
+import { correctedEndpoint, healthCheckModel } from '../utils/ai-model-health';
+import {
+  assertLocalityDeclarable,
+  revalidateLocality,
+} from '../../ai_mode/locality-declaration';
 
 const logger = Logger.getInstance({ service: 'AI Models Batch Controller' });
 const BATCH_CONCURRENCY = 3;
@@ -62,7 +74,9 @@ type BatchModel = {
 /** Settings a model may set for itself; credentials and the endpoint stay shared by the connection. */
 const PER_MODEL_CONFIG_KEYS: ReadonlySet<string> = new Set(
   [...AI_PUBLIC_CONFIG_KEYS, ...EXTRA_AI_PUBLIC_CONFIG_KEYS].filter(
-    (key) => key !== 'model' && key !== 'modelFriendlyName',
+    // How a connection signs in is shared by its models, as its credentials are.
+    (key) =>
+      key !== 'model' && key !== 'modelFriendlyName' && key !== 'authMethod',
   ),
 );
 
@@ -102,42 +116,6 @@ async function publishConfigured(
   } catch (error) {
     logger.error('Error sending AI model event', { error });
   }
-}
-
-async function healthCheckModel(
-  appConfig: AppConfig,
-  headers: Record<string, string>,
-  modelType: string,
-  provider: string,
-  configuration: Record<string, unknown>,
-  flags: {
-    isMultimodal: boolean;
-    isReasoning: boolean;
-    isDefault: boolean;
-    contextLength?: number | null;
-    becomesActive?: boolean;
-  },
-): Promise<{ ok: boolean; message: string }> {
-  const options: AICommandOptions = {
-    uri: `${appConfig.aiBackend}/api/v1/health-check/${encodeURIComponent(modelType)}`,
-    method: HttpMethod.POST,
-    headers,
-    body: {
-      provider,
-      configuration,
-      modelType,
-      ...flags,
-    },
-  };
-  const response = (await new AIServiceCommand(options).execute()) as AIServiceResponse;
-  if (response?.statusCode === 200) {
-    return { ok: true, message: 'healthy' };
-  }
-  const data = (response?.data ?? {}) as { message?: string; error?: { message?: string } };
-  return {
-    ok: false,
-    message: data.message || data.error?.message || 'Health check failed',
-  };
 }
 
 function writeSse(res: Response, event: string, data: unknown) {
@@ -189,8 +167,8 @@ export function discoverAIModels(
         },
       };
       const response = (await new AIServiceCommand(options).execute()) as AIServiceResponse;
-      // An error answer that was not JSON (a proxy's page) is mapped, so it keeps the envelope and Retry-After.
-      if (response.statusCode >= 400 && response.data === undefined) {
+      // An error answer, JSON or not (a proxy's page), is mapped, so it keeps the envelope and Retry-After.
+      if (response.statusCode >= 400) {
         throw handleBackendError(response, 'discover AI models');
       }
       res.status(response?.statusCode ?? 502).json(response?.data ?? { status: 'error' });
@@ -215,6 +193,7 @@ export function batchAddAIModels(
         models,
         defaultModel,
         connectionId: requestedConnectionId,
+        locality,
       } = req.body as {
         modelType: string;
         provider: string;
@@ -222,7 +201,11 @@ export function batchAddAIModels(
         models: BatchModel[];
         defaultModel?: string;
         connectionId?: string;
+        locality?: 'local';
       };
+      if (sendsUnusedSecret(configuration)) {
+        throw new BadRequestError(KEYLESS_TAKES_NO_KEY);
+      }
       if (!isAIModelType(modelType)) {
         res.status(400).json({
           status: 'error',
@@ -230,6 +213,7 @@ export function batchAddAIModels(
         });
         return;
       }
+      assertLocalityDeclarable(locality, modelType, provider, configuration);
       const repo = aiModelsRepository(
         keyValueStoreService,
         save,
@@ -238,11 +222,10 @@ export function batchAddAIModels(
       );
       const connectionMembers = (
         stored: AIModelsConfig | null,
+        id: string | undefined = requestedConnectionId,
       ): AIModelConfiguration[] =>
         AI_MODEL_TYPES.flatMap((type) =>
-          (stored?.[type] ?? []).filter(
-            (entry) => entry.connectionId === requestedConnectionId,
-          ),
+          (stored?.[type] ?? []).filter((entry) => entry.connectionId === id),
         );
       // A connection shares one key, so a later rotation would send it to this endpoint too.
       const joinsOtherEndpoint = (members: AIModelConfiguration[]): boolean =>
@@ -253,6 +236,14 @@ export function batchAddAIModels(
             provider,
           ),
         );
+      // Nor with models that sign in the other way: a rotation refuses a connection that holds both.
+      const joinsOtherSignIn = (members: AIModelConfiguration[]): boolean =>
+        members.some(
+          (entry) =>
+            signsInWithServerIdentity(
+              entry.configuration as Record<string, unknown>,
+            ) !== signsInWithServerIdentity(configuration),
+        );
       if (requestedConnectionId) {
         const members = connectionMembers(await repo.read());
         if (!members.some((entry) => entry.provider === provider)) {
@@ -261,6 +252,14 @@ export function batchAddAIModels(
             message: 'connectionId does not match a saved connection for this provider',
           });
           return;
+        }
+        // A retry resends the URL that was typed, but the batch it retries may have saved the connection with /v1 added.
+        const ownEndpoint = correctedEndpoint(
+          members.find((entry) => entry.provider === provider)?.configuration,
+          configuration,
+        );
+        if (ownEndpoint) {
+          configuration.endpoint = ownEndpoint;
         }
         if (joinsOtherEndpoint(members)) {
           // No credential fixes this: the endpoint itself differs.
@@ -272,6 +271,11 @@ export function batchAddAIModels(
           });
           return;
         }
+        if (joinsOtherSignIn(members)) {
+          throw new BadRequestError(
+            'This connection uses a different authentication method. Add these models as a new connection.',
+          );
+        }
       }
 
       // Only this embedding may resize the vector store. A failed check must
@@ -279,7 +283,7 @@ export function batchAddAIModels(
       // as the one that will embed.
       let embeddingActiveId: string | undefined;
       if (modelType === 'embedding') {
-        const storedModels = await repo.read();
+        const storedModels = await repo.readForSave();
         const existing = storedModels?.embedding ?? [];
         if (defaultModel || existing.length === 0) {
           embeddingActiveId = defaultModel ?? models[0]?.model;
@@ -301,7 +305,7 @@ export function batchAddAIModels(
       });
 
       const connectionId = requestedConnectionId ?? randomUUID();
-      const shared = { ...configuration };
+      const shared = withoutUnusedSecret({ ...configuration });
       delete shared.model;
       delete shared.modelFriendlyName;
       let saved = 0;
@@ -312,7 +316,7 @@ export function batchAddAIModels(
           return;
         }
         writeSse(res, 'progress', { model: model.model, status: 'checking' });
-        const modelConfiguration = {
+        const modelConfiguration: Record<string, unknown> = {
           ...shared,
           ...perModelConfiguration(model),
           model: model.model,
@@ -330,13 +334,19 @@ export function batchAddAIModels(
             isReasoning: model.isReasoning,
             isDefault,
             contextLength: model.contextLength,
+            ...(locality === 'local' ? { locality } : {}),
             ...(modelType === 'embedding'
               ? { becomesActive: model.model === embeddingActiveId }
               : {}),
+            // A new connection only: an existing one keeps the endpoint its models share.
+            correctEndpoint: !requestedConnectionId,
           },
         );
         if (aborted) {
           return;
+        }
+        if (health.endpoint) {
+          modelConfiguration.endpoint = health.endpoint;
         }
         if (!health.ok) {
           writeSse(res, 'progress', {
@@ -347,12 +357,37 @@ export function batchAddAIModels(
           return;
         }
         const modelKey = randomUUID();
+        let savedElsewhere: string | undefined;
         const wrote = await repo
           .mutate((aiModels) => {
             // Another save can move or delete the connection during the check.
             if (requestedConnectionId) {
               const members = connectionMembers(aiModels);
-              if (members.length === 0 || joinsOtherEndpoint(members)) {
+              if (
+                members.length === 0 ||
+                joinsOtherEndpoint(members) ||
+                joinsOtherSignIn(members)
+              ) {
+                throw new AiModelsWriteAborted();
+              }
+            } else {
+              // Models are checked in parallel, so one can pass at the typed endpoint while another
+              // passes only with /v1. A connection shares one endpoint, or rotating its key is refused.
+              const members = connectionMembers(aiModels, connectionId);
+              // The first model saved can have been switched to the other sign-in meanwhile.
+              if (joinsOtherSignIn(members)) {
+                throw new AiModelsWriteAborted();
+              }
+              const other = members.find((entry) =>
+                aiModelDestinationsDiffer(
+                  modelConfiguration,
+                  entry.configuration,
+                  provider,
+                ),
+              );
+              if (other) {
+                const { endpoint } = other.configuration;
+                savedElsewhere = typeof endpoint === 'string' ? endpoint : '';
                 throw new AiModelsWriteAborted();
               }
             }
@@ -382,7 +417,9 @@ export function batchAddAIModels(
               ...(model.modelFriendlyName
                 ? { modelFriendlyName: model.modelFriendlyName }
                 : {}),
+              ...(locality === 'local' ? { locality } : {}),
             };
+            revalidateLocality(modelType, entry);
             bucket.push(entry);
           })
           .then(
@@ -393,15 +430,25 @@ export function batchAddAIModels(
             },
           );
         if (!wrote) {
+          const answeredAt =
+            typeof modelConfiguration.endpoint === 'string'
+              ? modelConfiguration.endpoint
+              : '';
           writeSse(res, 'progress', {
             model: model.model,
             status: 'failed',
             message:
-              'The connection changed while this model was being checked. Reload it and try again.',
+              savedElsewhere !== undefined
+                ? `This model answers at ${answeredAt}, but the other models of this connection were saved with ${savedElsewhere}, and a connection has one endpoint. Add this model on its own with the endpoint ${answeredAt}.`
+                : 'The connection changed while this model was being checked. Reload it and try again.',
           });
           return;
         }
         saved += 1;
+        if (health.endpoint) {
+          // Only a saved endpoint is the connection's: the models still to be checked use it and skip the failing call.
+          shared.endpoint = health.endpoint;
+        }
         writeSse(res, 'progress', {
           model: model.model,
           status: 'healthy',
@@ -410,14 +457,21 @@ export function batchAddAIModels(
         });
       };
 
-      const workers = Array.from({ length: Math.min(BATCH_CONCURRENCY, models.length) }, async () => {
+      // The active embedding's check can rebuild the vector store, so it runs before any other model can be
+      // saved at an endpoint that would get it refused after that rebuild.
+      const first = models.find((model) => model.model === embeddingActiveId);
+      if (first) {
+        await runOne(first);
+      }
+      const rest = first ? models.filter((model) => model !== first) : models;
+      const workers = Array.from({ length: Math.min(BATCH_CONCURRENCY, rest.length) }, async () => {
         while (!aborted) {
           const index = cursor;
           cursor += 1;
-          if (index >= models.length) {
+          if (index >= rest.length) {
             return;
           }
-          const model = models[index];
+          const model = rest[index];
           if (!model) {
             return;
           }
@@ -441,6 +495,10 @@ export function batchAddAIModels(
     }
   };
 }
+
+const KEYLESS_ROTATION_REFUSED =
+  "These models sign in with this server's identity, so a new key would not be used. " +
+  'Edit a model and choose a key as its authentication method first.';
 
 export function rotateConnectionCredentials(
   keyValueStoreService: KeyValueStoreService,
@@ -475,6 +533,16 @@ export function rotateConnectionCredentials(
         res.status(404).json({ status: 'error', message: 'Connection not found' });
         return;
       }
+      // A key saved beside a keyless sign-in would never be used.
+      if (
+        members.some(({ entry }) =>
+          signsInWithServerIdentity(
+            entry.configuration as Record<string, unknown>,
+          ),
+        )
+      ) {
+        throw new BadRequestError(KEYLESS_ROTATION_REFUSED);
+      }
       // One key for every member, checked against one endpoint: refuse before it is sent anywhere.
       const spansEndpoints = connectionEndpointsDifferBody(members);
       if (spansEndpoints) {
@@ -494,8 +562,13 @@ export function rotateConnectionCredentials(
           isDefault: Boolean(sample.entry.isDefault),
           contextLength: sample.entry.contextLength,
           becomesActive: false,
+          ...(sample.entry.locality === 'local'
+            ? { locality: 'local' as const }
+            : {}),
         },
       );
+      // The AI service refused before checking (its sign-in 503): relayed as that 503, not as a bad key.
+      if (health.unavailable) throw health.unavailable;
       if (!health.ok) {
         res.status(400).json({ status: 'error', message: health.message });
         return;
@@ -514,7 +587,16 @@ export function rotateConnectionCredentials(
                 current.push({ modelType, entry });
             }
           }
-          // A member moved between the read and this write.
+          // A member moved, or switched to the server's identity, between the read and this write.
+          if (
+            current.some(({ entry }) =>
+              signsInWithServerIdentity(
+                entry.configuration as Record<string, unknown>,
+              ),
+            )
+          ) {
+            throw new BadRequestError(KEYLESS_ROTATION_REFUSED);
+          }
           refusal = connectionEndpointsDifferBody(current);
           if (refusal) throw new AiModelsWriteAborted();
           for (const { entry } of current.slice(1)) {

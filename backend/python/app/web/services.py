@@ -7,11 +7,17 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from app.web.budget import WebBudget
-from app.web.chain import ChainOutcome, Cooldowns, InFlight, run_chain
+from app.web.chain import ChainFailed, ChainOutcome, Cooldowns, InFlight, run_chain
 from app.web.deadline import Deadline
 from app.web.errors import AccessDenied, InvalidUrl, WebError
-from app.web.fetch.images import fetch_image_data_uri
-from app.web.models import Attempt, CallerContext, WebPage, WebResult
+from app.web.fetch.images import fetch_image
+from app.web.models import (
+    Attempt,
+    CallerContext,
+    LoadedImage,
+    WebPage,
+    WebResult,
+)
 from app.web.ports import AccessRequest, ContentFetcher, SearchProvider, WebAccessGate
 from app.web.url import canonical_url
 
@@ -77,17 +83,23 @@ class WebSearchService(_Guarded):
     async def search(self, query: str, caller: CallerContext) -> SearchOutcome:
         """Results from the first provider that answers, deduplicated by page, without any the
         caller may not open. Raises a ``WebError``."""
-        await self._require(AccessRequest("search", query, caller))
+        request = AccessRequest("search", query, caller)
+        await self._require(request)
         if self._budget is not None:
             self._budget.take_search()
-        outcome = await run_chain(
-            self._providers,
-            lambda provider, deadline: provider.search(query, deadline),
-            Deadline.after(SEARCH_DEADLINE_S, self._clock),
-            attempt_s=SEARCH_ATTEMPT_S,
-            cooldowns=self._cooldowns,
-            in_flight=self._in_flight,
-        )
+        try:
+            outcome = await run_chain(
+                self._providers,
+                lambda provider, deadline: provider.search(query, deadline),
+                Deadline.after(SEARCH_DEADLINE_S, self._clock),
+                attempt_s=SEARCH_ATTEMPT_S,
+                cooldowns=self._cooldowns,
+                in_flight=self._in_flight,
+            )
+        except ChainFailed as e:
+            await self._gate.after_search(request, e.attempts)
+            raise
+        await self._gate.after_search(request, outcome.attempts)
         return SearchOutcome(query, await self._visible(outcome.value, caller), outcome.served_by, outcome.attempts)
 
     async def _visible(self, results: Sequence[WebResult], caller: CallerContext) -> tuple[WebResult, ...]:
@@ -137,8 +149,8 @@ class WebFetchService(_Guarded):
             cooldowns=self._cooldowns,
         )
 
-    async def fetch_images(self, urls: Sequence[str], caller: CallerContext) -> list[str | None]:
-        """Each of ``urls`` as a ``data:`` URI, in order, or None where the gate refuses it or
+    async def fetch_images(self, urls: Sequence[str], caller: CallerContext) -> list[LoadedImage | None]:
+        """The image at each of ``urls``, in order, or None where the gate refuses it or
         it cannot be read (not an image, too large, unreachable, out of time). The gate is asked
         about every image and every redirect, as for a page. Never raises: an image is extra."""
         deadline = Deadline.after(IMAGES_DEADLINE_S, self._clock)
@@ -147,12 +159,12 @@ class WebFetchService(_Guarded):
         async def allow_hop(target: str) -> bool:
             return await self._allowed(target, caller)
 
-        async def one(url: str) -> str | None:
+        async def one(url: str) -> LoadedImage | None:
             try:
                 if not await self._allowed(url, caller):
                     return None
                 async with gate:
-                    return await fetch_image_data_uri(url, deadline, allow_hop=allow_hop)
+                    return await fetch_image(url, deadline, allow_hop=allow_hop)
             except WebError as e:
                 logger.info("Page image not read (%s): %s", e.error_type, e.message)
             except Exception:

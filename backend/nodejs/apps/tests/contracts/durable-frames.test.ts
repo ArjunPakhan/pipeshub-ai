@@ -14,13 +14,16 @@ import {
   parseSse,
   project,
   readJournal,
+  withoutActionMarks,
+  withoutPartsLeftOut,
 } from './support/durable'
 
 /**
  * D-5 at browser-frame level: each P0.7 agent and chat scenario, run durably
  * (`contracts/harness/vectors/journals/`), projected by Node, gives the frames
- * the legacy stream gave (`tests/contracts/golden/<scenario>.sse`) modulo ids
- * and delta chunking — live (Redis) and journal-only (no Redis, L-5).
+ * the legacy stream gave (`tests/contracts/golden/<scenario>.sse`) modulo ids,
+ * delta chunking and the legacy relay's snapshot fields — live (Redis) and
+ * journal-only (no Redis, L-5).
  */
 const compareOrWriteAt = (target: string, actual: string): void => {
   if (updateGoldens()) {
@@ -39,13 +42,17 @@ describe('contract: durable runs stream the legacy browser frames (D-5)', () => 
     it(`${scenario}: live`, () => {
       const journal = readJournal(scenario)
       const frames = project(journal, liveSteps(journal))
-      expect(normalizeFrames(frames.map((f) => f.frame))).to.deep.equal(legacy())
+      const expected = legacy()
+      const durable = normalizeFrames(withoutActionMarks(frames.map((f) => f.frame)))
+      expect(withoutPartsLeftOut(durable, expected)).to.deep.equal(expected)
     })
 
     it(`${scenario}: journal only`, () => {
       const journal = readJournal(scenario)
       const frames = project(journal, journalOnlySteps(journal))
-      expect(normalizeFrames(frames.map((f) => f.frame))).to.deep.equal(legacy())
+      const expected = legacy()
+      const durable = normalizeFrames(withoutActionMarks(frames.map((f) => f.frame)))
+      expect(withoutPartsLeftOut(durable, expected)).to.deep.equal(expected)
     })
   }
 })
@@ -74,13 +81,15 @@ describe('contract: the transcript projection equals the live parts and the lega
             .replace(/"runId":"[^"]+"/g, '"runId":"<run>"')
             .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|uuid-\d+/g, '<uuid>'),
         )
-      // What only a durable run can save (CTL-3b): its plan as a part and each step's timing from the journal.
+      // What only a durable run can save (CTL-3b): its plan as a part, each step's timing from the journal and that a
+      // step was an action (`approved`; the goldens' loop marked none).
       const legacyShaped = (parts as Array<Record<string, unknown>>)
         .filter((part) => part['type'] !== 'plan')
         .map((original) => {
           const part = { ...original }
           delete part['durationMs']
           delete part['elapsedMs']
+          delete part['approved']
           return part
         })
       expect(sameRunIds(legacyShaped), 'parts equal the legacy persisted parts').to.deep.equal(sameRunIds(persisted))

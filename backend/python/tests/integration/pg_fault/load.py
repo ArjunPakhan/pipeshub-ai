@@ -97,6 +97,8 @@ class Stack:
     def environ(self) -> dict[str, str]:
         """The environment of the services (one process here plays connectors, indexing and query)."""
         return {"PG_CORE_URL": self.dsn("connectors"), "PG_POOLER": "pgbouncer_txn" if self.pooler_port else "none",
+                # as docker-compose sets it for the bundled PgBouncer, which tracks prepared statements: the reads forced to a generic plan keep it
+                "PG_POOLER_PREPARED": "1" if self.pooler_port else "",
                 "PG_LISTEN_URL": self.direct("connectors"), "PG_JOBS_URL": self.direct("jobs"), "PG_RUNTIME_SERVICE": "connectors",
                 "MESSAGE_BROKER": "postgres", "DATA_STORE": "postgres", "KV_STORE_TYPE": "postgres", "PG_KG_PROJECT": "1",
                 "GRAPH_SCHEMA_ENFORCEMENT": "off", "PG_KG_SHADOW_SAMPLE": "0", "PG_QUEUE_RETRY_BASE_S": "0.1",
@@ -390,8 +392,10 @@ class KgLoad(Component):
         await until(drained, seconds)
 
     async def check(self) -> list[str]:
-        from tests.integration.graph_db.postgres.kg_fresh import differences
-        from tests.integration.graph_db.postgres.test_kg_backfill import verify
+        from tests.integration.graph_db.postgres.kg_fresh import (
+            difference_lines,
+            verify_as_read,
+        )
         assert self.worker is not None
         bad = []
         if self.worker._task is None or self.worker._task.done():
@@ -400,12 +404,9 @@ class KgLoad(Component):
             bad.append(f"the kg worker made no pass after the fault ({self.worker.passes} passes)")
         if (n := await self._log_rows()) != 0:
             bad.append(f"{n} change log row(s) left undrained")
-        if await differences(self.provider, self.org):
-            bad.append("kg differs from a fresh projection of the graph")
         for app in ("app1", "app2"):
-            res = await verify(self.db, self.org, app)
-            if not res.ok:
-                bad.append(f"kg verify of {app}: {res.summary()}")
+            bad += await verify_as_read(self.db, self.org, app)
+        bad += [f"kg differs from a fresh projection of the graph: {line}" for line in await difference_lines(self.provider, self.org)]
         return bad
 
     async def close(self) -> None:
@@ -424,7 +425,9 @@ class ConfigLoad(Component):
         super().__init__()
         self.a = ConfigurationService(log, EncryptedKeyValueStore(log))
         self.b = ConfigurationService(log, EncryptedKeyValueStore(log))
-        self.key = f"/services/connectors/fault{uuid.uuid4().hex[:8]}/setting"
+        # A key the store holds as plain JSON, so every ``set_config`` of it is a plain overwrite. Under a path the store encrypts,
+        # a store may treat the key as write-once, and the load would then never get an acknowledged write after the first.
+        self.key = f"/services/janitor/fault{uuid.uuid4().hex[:8]}/setting"
         self.acked = 0              # the last value a write of ``a`` returned for
         self.tried = 0              # the last value ``a`` tried to write
 
@@ -682,6 +685,10 @@ class Reads(Component):
             name = "postgres-kh"
             not_ready = 0
 
+            def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+                super().__init__(*args, **kwargs)
+                self.refused: list = []      # check() of test_conformance_kh_pg appends the worlds the listing refused as not copied
+
             async def _ns(self, world: Any) -> Any:  # noqa: ANN401
                 await super()._ns(world)
                 return _Ns(self._prefix[world])
@@ -724,11 +731,18 @@ class Reads(Component):
         return [f"{f.kind} {f.scenario} {f.viewer} -> {f.node}: {f.reason}" for f in report.findings]
 
     async def _kh_world(self, world: Any, sid: str) -> list[str]:  # noqa: ANN401
-        from tests.integration.graph_db.postgres.test_conformance_kh_pg import _bad
+        from tests.integration.graph_db.postgres.test_conformance_kh_pg import (
+            KNOWN_REFUSED,
+            _bad,
+        )
         from tests.integration.graph_db.postgres.test_conformance_kh_pg import (
             check as kh_check,
         )
-        return [f"kh {f.kind} {f.scenario} {f.viewer}: {f.detail}" for f in _bad(await kh_check(self.kh, world, sid))]    # type: ignore[arg-type]
+        refused = self.kh.refused.count(world)      # by world: passes may run side by side
+        found = await kh_check(self.kh, world, sid)    # type: ignore[arg-type]
+        if self.kh.refused.count(world) > refused and sid not in KNOWN_REFUSED:      # a refused world is never listed: only a known one may pass unchecked
+            return [f"kh {sid}: refused as not copied, so never held to the oracle, and not in KNOWN_REFUSED"]
+        return [f"kh {f.kind} {f.scenario} {f.viewer}: {f.detail}" for f in _bad(found)]
 
     def _asks(self) -> list[Callable[[], Awaitable[list[str]]]]:
         """One question per reader and world: what the loop and the check ask."""

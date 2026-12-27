@@ -2,7 +2,8 @@
 
 Subclass :class:`MemorySourceContract` and provide ``memory_world``: a
 :class:`MemoryWorld` whose ``source`` builds a run's source with the given
-memories pinned (as the host stores them, newest first) and the given write
+memories pinned (as the host stores them, newest first; one without sources as
+learned in a turn that is known to have read nothing) and the given write
 scopes granted, and whose ``forget`` deletes a memory from the host's store.
 """
 
@@ -12,7 +13,13 @@ from typing import TYPE_CHECKING, Protocol
 
 import pytest
 
-from harness_core.memories.types import MemoryProposal, MemoryRefused, RecalledMemory
+from harness_core.effects.types import args_digest
+from harness_core.memories.types import (
+    ForgetApproval,
+    MemoryProposal,
+    MemoryRefused,
+    RecalledMemory,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Sequence
@@ -28,6 +35,14 @@ FACT = RecalledMemory(
     "session",
     "fact",
     "The quarterly report is due on the 5th.",
+    {"complete": True, "sources": []},
+)
+# A run is given only what was learned from no source; this one it may look up.
+FROM_RECORD = RecalledMemory(
+    "mem_rec",
+    "user",
+    "fact",
+    "The Q3 plan names Dana.",
     {"complete": True, "sources": [{"kind": "indexed", "recordId": "r1"}]},
 )
 
@@ -71,6 +86,33 @@ class MemorySourceContract:
         assert again.memory_id == first.memory_id and not again.created
         other = await source.propose(MemoryProposal("Works in the Paris office.", "fact", "user"))
         assert other.memory_id != first.memory_id
+
+    async def test_mem02_the_turns_proposals_are_listed_once_each(self, memory_world: MemoryWorld) -> None:
+        source = await memory_world.source([], ["user"])
+        assert list(await source.turn_proposals()) == []
+        proposal = MemoryProposal("Leads the platform team.", "fact", "user")
+        made = await source.propose(proposal)
+        _ = await source.propose(proposal)
+        listed = list(await source.turn_proposals())
+        assert [(m.memory_id, m.scope, m.kind, m.content) for m in listed] == [
+            (made.memory_id, "user", "fact", "Leads the platform team.")
+        ]
+
+    async def test_mem03_a_search_finds_what_the_words_match_and_nothing_else(self, memory_world: MemoryWorld) -> None:
+        clean = {"complete": True, "sources": []}
+        role = RecalledMemory("mem-role", "user", "fact", "Is the CTO of PipesHub.", clean)
+        town = RecalledMemory("mem-town", "user", "fact", "Lives in Pune.", clean)
+        source = await memory_world.source([role, town], ["user"])
+        found = list(await source.search("What does the CTO own?"))
+        assert [(m.content, m.scope, m.kind) for m in found] == [("Is the CTO of PipesHub.", "user", "fact")]
+        assert list(await source.search("kafka consumer lag")) == []
+        await memory_world.forget(found[0].memory_id)
+        assert list(await source.search("CTO")) == []
+
+    async def test_a_memory_looked_up_brings_the_sources_it_was_learned_from(self, memory_world: MemoryWorld) -> None:
+        source = await memory_world.source([PREFERENCE, FROM_RECORD], ["user"])
+        found = list(await source.search("Who does the Q3 plan name?"))
+        assert [(m.memory_id, dict(m.label)) for m in found] == [(FROM_RECORD.memory_id, dict(FROM_RECORD.label))]
 
     async def test_a_scope_not_granted_is_refused(self, memory_world: MemoryWorld) -> None:
         source = await memory_world.source([], ["session"])
@@ -118,4 +160,27 @@ class MemorySourceContract:
             assert refused.value.detail == "MEMORY_REPLACE_UNKNOWN", (replaces, scope)
 
 
-__all__ = ["FACT", "PREFERENCE", "MemorySourceContract", "MemoryWorld"]
+    async def test_mem04_the_person_s_own_memories_may_be_asked_about_by_scope(self, memory_world: MemoryWorld) -> None:
+        source = await memory_world.source([PREFERENCE, FACT], ["user", "session"])
+        assert await source.forgettable(PREFERENCE.memory_id) == "user"
+        assert await source.forgettable(FACT.memory_id) == "session"
+        with pytest.raises(MemoryRefused) as refused:
+            _ = await source.forgettable("mem_nobody")
+        assert refused.value.detail == "MEMORY_NOT_FOUND"
+
+    async def test_mem04_a_run_that_may_not_keep_memories_may_not_forget_one(self, memory_world: MemoryWorld) -> None:
+        source = await memory_world.source([PREFERENCE], [])
+        with pytest.raises(MemoryRefused) as refused:
+            _ = await source.forgettable(PREFERENCE.memory_id)
+        assert refused.value.detail == "MEMORY_WRITE_NOT_GRANTED"
+
+    async def test_mem04_nothing_is_forgotten_without_the_person_s_approval(self, memory_world: MemoryWorld) -> None:
+        source = await memory_world.source([PREFERENCE, FACT], ["user", "session"])
+        unasked = ForgetApproval("ix-never-asked", args_digest({"memory_id": PREFERENCE.memory_id}))
+        with pytest.raises(MemoryRefused) as refused:
+            _ = await source.forget_approved(PREFERENCE.memory_id, unasked)
+        assert refused.value.detail == "MEMORY_FORGET_NOT_APPROVED"
+        assert PREFERENCE.memory_id in [m.memory_id for m in await source.recall()]
+
+
+__all__ = ["FACT", "FROM_RECORD", "PREFERENCE", "MemorySourceContract", "MemoryWorld"]

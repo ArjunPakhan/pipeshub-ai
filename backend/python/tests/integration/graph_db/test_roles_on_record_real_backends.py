@@ -2,7 +2,7 @@
 own permission edge into a record, from each store's edge shape, on Neo4j and ArangoDB. PostgreSQL is in
 ``postgres/test_roles_on_record.py``.
 
-  docker compose -f deployment/docker-compose/docker-compose.integration.graph-db.yml \\
+  docker compose -f deployment/docker-compose/integration/docker-compose.integration.graph-db.yml \\
     up -d --wait neo4j-graph-it arango-graph-it
   cd backend/python && pytest tests/integration/graph_db/test_roles_on_record_real_backends.py -m integration
 """
@@ -27,6 +27,7 @@ from tests.integration.graph_db.test_record_graph_write_concurrency import (
     _open_neo4j,
 )
 from tests.integration.graph_db.test_record_people_real_backends import _cleanup
+from tests.integration.real_graph import write_org
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -71,6 +72,7 @@ async def world(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch)
 async def _seed(provider: Any, org: str) -> None:  # noqa: ANN401
     """A record with a user's own WRITER edge, a group's own READER edge and an external collaborator's (a Person's)
     READER edge, and a user whose READER edge is on the record group the record inherits from."""
+    await write_org(provider, org)
     app = f"{org}-app"
     await provider.batch_upsert_nodes([
         {"id": f"{org}-writer", "userId": f"{org}-writer", "orgId": org, "email": f"Writer@{org}.test", "fullName": "W"},

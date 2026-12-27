@@ -21,6 +21,7 @@ from app.connectors.core.base.sync_point.sync_point import (
 from app.connectors.sources.slack.common.rate_limits import Tier
 from app.models.entities import Record, RecordType
 from app.services.graph_db.common.record_visibility import RecordVisibility
+from app.utils.error_class import log_skipped_part
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -81,7 +82,7 @@ class SlackFullSyncKeepMixin:
         pending_before = list(pending_threads)
         handled_ts: set[str] = set()
         if deferred_threads:
-            self.logger.info(
+            self.logger.debug(
                 f"Processing {len(deferred_threads)} deferred threads for channel {channel_id}"
             )
             for dt in deferred_threads:
@@ -114,8 +115,14 @@ class SlackFullSyncKeepMixin:
                     # No checkpoint, or checkpoint exists but the RG node was
                     # removed (orphan sync_point) ⇒ full path so the RG is
                     # rebuilt and edges reasserted.
-                    if not last_reply_ts or not existing_rg_id:
-                        self.logger.info(
+                    # A thread that lost a reply or its parent is read in full, so its sync
+                    # point never takes the smaller count without the lost ones dropped.
+                    read_in_full = (
+                        not last_reply_ts or not existing_rg_id
+                        or self._thread_lost_messages(dt.msg, sp_data or {})
+                    )
+                    if read_in_full:
+                        self.logger.debug(
                             f"[DeferredThread] Processing thread parent ts={ts}, "
                             f"reply_count={dt.msg.get('reply_count')}, channel={dt.ctx.channel_id} (full)"
                         )
@@ -123,7 +130,7 @@ class SlackFullSyncKeepMixin:
                             dt.msg, dt.ctx, dt.rg_id
                         )
                     else:
-                        self.logger.info(
+                        self.logger.debug(
                             f"[DeferredThread] Processing thread parent ts={ts}, "
                             f"reply_count={dt.msg.get('reply_count')}, channel={dt.ctx.channel_id} (incremental)"
                         )
@@ -144,18 +151,19 @@ class SlackFullSyncKeepMixin:
                         )
                         continue
 
-                    latest_reply = dt.msg.get("latest_reply") or ts
                     await self.audit_log_sync_point.update_sync_point(
-                        thread_sp_key, {"last_reply_ts": latest_reply}
+                        thread_sp_key, self._thread_sync_point_value(
+                            dt.msg, dt.msg.get("latest_reply") or ts,
+                            parent_dropped=read_in_full or bool((sp_data or {}).get("parent_deleted")),
+                        ),
                     )
                     if ts in pending_threads:
                         pending_threads.remove(ts)
                 except Exception as exc:
                     incomplete_threads += 1
-                    self.logger.error(
-                        f"[DeferredThread] Thread processing FAILED for ts={ts}, "
+                    log_skipped_part(
+                        self.logger, exc, f"[DeferredThread] Thread processing FAILED for ts={ts}, "
                         f"channel={dt.ctx.channel_id}: {exc}",
-                        exc_info=True,
                     )
 
         if not history_error and channel_id not in self._kept_channel_ids:
@@ -193,7 +201,7 @@ class SlackFullSyncKeepMixin:
             await self.messages_sync_point.update_sync_point(
                 sync_key, {"last_sync_time": newest_ts}
             )
-            self.logger.info(f"Checkpoint updated for {channel_id}: ts={newest_ts}")
+            self.logger.debug(f"Checkpoint updated for {channel_id}: ts={newest_ts}")
 
         self.logger.info(f"{total_msgs} messages synced for {channel_id}")
 
@@ -376,7 +384,9 @@ class SlackFullSyncKeepMixin:
             )
         path = self._pending_threads_path(channel_id)
         if pending or not self._delete_empty_pending_threads:
-            saved = await self.config_service.set_config(path, {"thread_ts": pending}, keep_in_cache=False)
+            value = {"thread_ts": pending}
+            # update_config: a connector key is written only by compare-and-set.
+            saved = await self.config_service.update_config(path, lambda _current: value, keep_in_cache=False)
         else:
             saved = await delete_config_confirmed(self.config_service, path)
         if not saved:
@@ -406,7 +416,7 @@ class SlackFullSyncKeepMixin:
                 (m for m in resp.data.get("messages", []) if m.get("ts") == ts), None
             )
             if not parent or not parent.get("reply_count"):
-                self.logger.info(
+                self.logger.debug(
                     f"Thread ts={ts} in {channel_id} has no replies left to read; no longer retried"
                 )
                 return True
@@ -418,10 +428,23 @@ class SlackFullSyncKeepMixin:
             return result is True
         except Exception as exc:
             self._full_sync_read_failed = True
-            self.logger.error(
-                f"Retry of thread ts={ts} in {channel_id} failed: {exc}", exc_info=True
+            log_skipped_part(
+                self.logger, exc, f"Retry of thread ts={ts} in {channel_id} failed: {exc}"
             )
             return False
+
+    def _thread_lost_messages(self, parent: dict[str, Any], sync_point: dict[str, Any]) -> bool:
+        """Whether a thread read before lost messages since, so it must be read in full.
+        A connector that does not look for deleted messages answers False."""
+        return False
+
+    def _thread_sync_point_value(
+        self, parent: dict[str, Any], latest_reply: str, *, parent_dropped: bool,
+    ) -> dict[str, Any]:
+        """What a thread's sync point holds once its replies up to ``latest_reply`` were read.
+        ``parent_dropped``: the thread was read in full, or an earlier full read already left
+        out a deleted parent, so its stored records no longer hold the parent's text."""
+        return {"last_reply_ts": latest_reply}
 
     def _pending_parent_skipped(self, channel_id: str, ts: str, parent: dict[str, Any]) -> bool:
         """Whether a pending thread whose parent is still there needs no more retries

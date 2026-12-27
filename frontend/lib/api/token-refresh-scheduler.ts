@@ -15,21 +15,23 @@
  * 2. `storage` event on the signed-in mark — another tab signed out (this
  *    one follows), signed in as someone else (this one reloads), or signed
  *    in while this one was signed out (this one restores from the session).
+ *    A sign-out also settles a restore that still waits for the server.
  * 3. `visibilitychange` — when the tab returns to foreground (e.g. after
  *    laptop sleep, where setTimeout firing is unreliable) the scheduler
- *    re-checks expiry and refreshes immediately if needed.
+ *    re-checks expiry and refreshes immediately if needed, or at once while
+ *    the session could not be checked (the Reconnecting… notice shows).
  */
 
 import { restoreSession } from '@/lib/store/auth-store';
 import { useAuthStore } from '@/config';
-import { accountOfToken, SESSION_HINT_KEY } from '@/lib/auth/session-credential';
+import { abandonSessionRequests, accountOfToken, SESSION_HINT_KEY } from '@/lib/auth/session-credential';
 import {
   refreshOrSignOut,
   isTokenExpired,
   getTokenExpirySeconds,
   DEFAULT_EXPIRY_BUFFER_SECONDS,
 } from './token-refresh';
-import { createCooldownRetrier, setSessionReconnecting } from '@/lib/api/refresh-retry';
+import { createCooldownRetrier, isSessionReconnecting, setSessionReconnecting } from '@/lib/api/refresh-retry';
 // Registers the Reconnecting… notice the refresh retries show.
 import '@/lib/api/session-notice';
 /**
@@ -59,10 +61,9 @@ const cooldownRetry = createCooldownRetrier(() => {
 });
 
 async function refreshNow(): Promise<void> {
-  // Clear before awaiting so a second timer cannot stack on top of this one.
-  // The post-success setTokens will re-arm the timer via the zustand subscription.
-  timerId = null;
-  scheduledForToken = null;
+  // Cancel before awaiting: a pending timer (this refresh came from the tab returning) would fire a
+  // second refresh. The post-success setTokens will re-arm the timer via the zustand subscription.
+  clearTimer();
 
   // A refusal logs the user out, unless the session already ended meanwhile; then the timer may
   // already belong to the next person, so it is left alone.
@@ -151,11 +152,13 @@ export function cancel(): void {
 function handleStorageEvent(event: StorageEvent): void {
   if (event.key !== SESSION_HINT_KEY && event.key !== null) return;
   if (event.oldValue === event.newValue) return;
+  // The session a request here is out for was ended or replaced in the other tab: its late answer must not come back.
+  if (event.oldValue !== null) abandonSessionRequests();
   const current = useAuthStore.getState().accessToken;
 
   // Another tab signed out (or cleared the site's storage) → mirror that here.
   if (event.newValue === null) {
-    if (current) useAuthStore.getState().logout();
+    if (current || useAuthStore.getState().sessionCheck) useAuthStore.getState().logout();
     return;
   }
 
@@ -175,7 +178,10 @@ function handleStorageEvent(event: StorageEvent): void {
 
 function handleOnline(): void {
   const token = useAuthStore.getState().accessToken;
-  if (!token) return;
+  if (!token) {
+    useAuthStore.getState().retrySessionCheck();
+    return;
+  }
   // Back on the network: a refresh that was waiting on it can go now.
   cooldownRetry.reset();
   if (isTokenExpired(token)) void refreshNow();
@@ -186,8 +192,12 @@ function handleVisibilityChange(): void {
     return;
   }
   const token = useAuthStore.getState().accessToken;
-  if (!token) return;
-  if (isTokenExpired(token)) {
+  if (!token) {
+    useAuthStore.getState().retrySessionCheck();
+    return;
+  }
+  // Back in front while the session could not be checked: try now rather than wait out the cooldown.
+  if (isTokenExpired(token) || isSessionReconnecting()) {
     // Back in front of the person: a refresh that was waiting out the outage can go now.
     cooldownRetry.reset();
     void refreshNow();

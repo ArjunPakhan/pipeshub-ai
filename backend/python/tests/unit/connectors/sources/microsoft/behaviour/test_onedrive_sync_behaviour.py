@@ -59,6 +59,11 @@ from app.connectors.core.base.connector.connector_service import (
 from app.connectors.core.registry.filters import FilterCollection, IndexingFilterKey
 from app.connectors.core.sync import sync_runner
 from app.connectors.core.sync.full_sync_coverage import FullSyncSeen
+from app.connectors.core.sync.run_context import (
+    SyncRunStats,
+    bind_run_stats,
+    unread_parts,
+)
 from app.connectors.core.sync.sync_runner import run_sync_task
 from app.connectors.sources.microsoft.common.msgraph_client import MSGraphClient
 from app.connectors.sources.microsoft.onedrive import (
@@ -78,6 +83,11 @@ from app.connectors.sources.microsoft.sharepoint_online.container_tracker import
 )
 from app.models.entities import FileRecord, RecordGroupType, RecordType, SourcePerson
 from app.models.permission import EntityType, PermissionType
+from tests.support.harness_edition import default_harness_edition  # noqa: F401 - the fixture, used by name
+from tests.support.log_capture import assert_event_absent, logged_line
+
+# The connector as it is with no source metadata reader: these tests count every request a sync makes.
+pytestmark = pytest.mark.usefixtures("default_harness_edition")
 
 MODULE = "app.connectors.sources.microsoft.onedrive.connector"
 CONNECTOR_ID = "onedrive-1"
@@ -172,6 +182,8 @@ class Tenant:
                  lambda _r: json_response(page(self.users, count=len(self.users) + self.hidden_users)))
         cloud.on("GET", "/v1.0/groups", lambda _r: json_response(page(self.groups)))
         cloud.on("GET", GROUPS_DELTA_PATH, self.groups_delta)
+        # the directory's deleted users (the SDK writes the cast as graph.user)
+        cloud.on("GET", "/v1.0/directory/deletedItems/graph.user", lambda _r: json_response(page([])))
 
     def add_user(self, user_id: str, email: str, name: str, user_type: str = "Member") -> TokenFeed:
         self.users.append({"id": user_id, "displayName": name, "mail": email, "userPrincipalName": email,
@@ -427,7 +439,7 @@ class TestDriveDeltaSync:
         group = db.record_groups[DRIVE]
         assert group.name == "Ana's OneDrive" and group.group_type == RecordGroupType.DRIVE
         (owner,) = db.record_group_permissions[DRIVE]
-        assert (owner.email, owner.type) == ("ana@acme.com", PermissionType.OWNER)
+        assert (owner.email, owner.external_id, owner.type) == ("ana@acme.com", "u-ana", PermissionType.OWNER)
         assert cloud.unrouted == []
 
     async def test_the_next_sync_starts_from_the_saved_delta_link_and_adds_only_changes(self, cloud, tenant, db, checkpoints) -> None:
@@ -655,6 +667,135 @@ class TestDriveDeltaSync:
         assert sorted(db.records) == ["f-ben"]
         assert drive_checkpoint(checkpoints, "u-ana") is None
         assert drive_checkpoint(checkpoints, "u-ben")["deltaLink"] == delta_link("u-ben", "D1")
+
+    async def test_a_run_that_could_not_read_a_drive_does_not_tell_the_user_it_succeeded(self, cloud, tenant, db, checkpoints, caplog) -> None:
+        caplog.set_level(logging.INFO)
+        ana = tenant.add_user("u-ana", "ana@acme.com", "Ana")
+        ben = tenant.add_user("u-ben", "ben@acme.com", "Ben")
+        ana.by_token[None] = graph_error(500, "generalException")
+        ben.by_token[None] = page([drive_item("f-ben", "ben.pdf", drive="drive-ben")], delta_link=delta_link("u-ben", "D1"))
+        connector = await ready_connector(db, checkpoints)
+
+        bind_run_stats(SyncRunStats())
+        await connector.run_sync()
+
+        assert unread_parts() == 1
+        titles = [n["title"] for n in await notes(connector)]
+        assert "OneDrive sync finished in part" in titles and "OneDrive sync complete" not in titles
+        logged_line(caplog.records, logging.INFO, "OneDrive connector sync finished in part: parts not read 1")
+        assert_event_absent(caplog.records, "OneDrive connector sync completed successfully")
+        caplog.clear()
+
+        # The failed drive kept no link, so the next run reads all of it and is a success.
+        ana.by_token[None] = page([drive_item("f-ana", "ana.pdf")], delta_link=delta_link("u-ana", "D1"))
+        ben.by_token["D1"] = page([], delta_link=delta_link("u-ben", "D2"))
+        bind_run_stats(SyncRunStats())
+        await connector.run_sync()
+
+        assert "f-ana" in db.records and unread_parts() == 0
+        assert "OneDrive sync complete" in [n["title"] for n in await notes(connector)]
+        logged_line(caplog.records, logging.INFO, "OneDrive connector sync completed successfully")
+
+    @pytest.mark.parametrize("change", ["deleted", "updated", "new"])
+    async def test_a_change_the_store_cannot_take_just_now_is_read_again(self, cloud, tenant, db, checkpoints, monkeypatch, change) -> None:
+        feed = tenant.add_user("u-ana", "ana@acme.com", "Ana")
+        feed.by_token[None] = page([drive_item("f1", "one.pdf")], delta_link=delta_link("u-ana", "D1"))
+        item = {
+            "deleted": deleted_business_item("f1"),
+            "updated": drive_item("f1", "one.pdf", etag="v2", quick_xor="hash-2"),
+            "new": drive_item("f2", "two.pdf"),
+        }[change]
+        feed.by_token["D1"] = page([item], delta_link=delta_link("u-ana", "D2"))
+        connector = await ready_connector(db, checkpoints)
+        await connector.run_sync()
+
+        target = {"deleted": "on_record_deleted", "updated": "on_record_metadata_update", "new": "get_record_by_external_id"}[change]
+        answer = getattr(connector.data_entities_processor, target)
+
+        async def store_busy(*args: object, **kwargs: object) -> object:
+            if change == "new" and "f2" not in (*args, *kwargs.values()):
+                return await answer(*args, **kwargs)
+            raise TimeoutError("the graph store did not answer")
+
+        with monkeypatch.context() as busy:
+            busy.setattr(connector.data_entities_processor, target, store_busy)
+            await connector.run_sync()
+        assert drive_checkpoint(checkpoints)["deltaLink"] == delta_link("u-ana", "D1"), "the change is not passed over"
+
+        await connector.run_sync()
+
+        assert drive_checkpoint(checkpoints)["deltaLink"] == delta_link("u-ana", "D2")
+        assert {"deleted": "f1" not in db.records, "updated": db.records.get("f1") and db.records["f1"].external_revision_id == "v2",
+                "new": "f2" in db.records}[change]
+
+    async def test_a_change_the_store_never_takes_is_passed_over_after_five_attempts(self, cloud, tenant, db, checkpoints, monkeypatch) -> None:
+        feed = tenant.add_user("u-ana", "ana@acme.com", "Ana")
+        feed.by_token[None] = page([drive_item("f1", "one.pdf")], delta_link=delta_link("u-ana", "D1"))
+        feed.by_token["D1"] = page([deleted_business_item("f1")], delta_link=delta_link("u-ana", "D2"))
+        connector = await ready_connector(db, checkpoints)
+        await connector.run_sync()
+        monkeypatch.setattr(connector.data_entities_processor, "on_record_deleted", AsyncMock(side_effect=TimeoutError("busy")))
+
+        for _ in range(4):
+            await connector.run_sync()
+            assert drive_checkpoint(checkpoints)["deltaLink"] == delta_link("u-ana", "D1")
+        await connector.run_sync()
+
+        assert drive_checkpoint(checkpoints)["deltaLink"] == delta_link("u-ana", "D2")
+
+    async def test_a_later_page_that_keeps_failing_is_passed_over_after_five_attempts(self, cloud, tenant, db, checkpoints, monkeypatch) -> None:
+        """Each run goes on at the page that failed: from the delta link, the pages before it would start its count again."""
+        feed = tenant.add_user("u-ana", "ana@acme.com", "Ana")
+        feed.by_token[None] = page([drive_item("f1", "one.pdf"), drive_item("f2", "two.pdf")], delta_link=delta_link("u-ana", "D1"))
+        feed.by_token["D1"] = page([drive_item("f3", "three.pdf")], next_link=delta_link("u-ana", "P2"))
+        feed.by_token["P2"] = page([deleted_business_item("f1")], next_link=delta_link("u-ana", "P3"))
+        feed.by_token["P3"] = page([drive_item("f4", "four.pdf")], delta_link=delta_link("u-ana", "D2"))
+        connector = await ready_connector(db, checkpoints)
+        await connector.run_sync()
+        monkeypatch.setattr(connector.data_entities_processor, "on_record_deleted", AsyncMock(side_effect=TimeoutError("busy")))
+
+        for _ in range(4):
+            await connector.run_sync()
+            assert "f4" not in db.records
+        assert feed.seen.count("D1") == 1
+        await connector.run_sync()
+
+        assert "f4" in db.records and drive_checkpoint(checkpoints)["deltaLink"] == delta_link("u-ana", "D2")
+        assert drive_checkpoint(checkpoints)["nextLink"] is None
+
+    async def test_a_saved_page_graph_no_longer_knows_is_read_again_from_the_delta_link(self, cloud, tenant, db, checkpoints) -> None:
+        feed = tenant.add_user("u-ana", "ana@acme.com", "Ana")
+        feed.by_token[None] = page([drive_item("f1", "one.pdf")], delta_link=delta_link("u-ana", "D1"))
+        feed.by_token["D1"] = page([drive_item("f2", "two.pdf")], next_link=delta_link("u-ana", "P2"))
+        feed.by_token["P2"] = graph_error(503, "serviceNotAvailable")
+        connector = await ready_connector(db, checkpoints)
+        await connector.run_sync()
+        await connector.run_sync()
+        assert drive_checkpoint(checkpoints)["nextLink"] == delta_link("u-ana", "P2")
+
+        feed.by_token["P2"] = graph_error(410, "resyncRequired")
+        feed.by_token["D1"] = page([drive_item("f2", "two.pdf"), drive_item("f3", "three.pdf")], delta_link=delta_link("u-ana", "D2"))
+        await connector.run_sync()
+
+        assert feed.seen[-2:] == ["P2", "D1"] and "f3" in db.records
+        assert drive_checkpoint(checkpoints)["deltaLink"] == delta_link("u-ana", "D2")
+
+    async def test_a_changed_file_whose_reindex_could_not_be_asked_for_is_asked_for_again(self, cloud, tenant, db, checkpoints, monkeypatch) -> None:
+        """The metadata write comes first; it must not store the new hash, or the page read again would see no new content."""
+        feed = tenant.add_user("u-ana", "ana@acme.com", "Ana")
+        feed.by_token[None] = page([drive_item("f1", "one.pdf")], delta_link=delta_link("u-ana", "D1"))
+        feed.by_token["D1"] = page([drive_item("f1", "one.pdf", etag="v2", quick_xor="hash-2")], delta_link=delta_link("u-ana", "D2"))
+        connector = await ready_connector(db, checkpoints)
+        await connector.run_sync()
+        with monkeypatch.context() as busy:
+            busy.setattr(connector.data_entities_processor, "on_record_content_update", AsyncMock(side_effect=TimeoutError("busy")))
+            await connector.run_sync()
+        assert db.content_updates == [] and db.records["f1"].external_revision_id == "v2"
+
+        await connector.run_sync()
+
+        (changed,) = db.content_updates
+        assert changed.quick_xor_hash == "hash-2" and db.records["f1"].quick_xor_hash == "hash-2"
 
     async def test_users_without_onedrive_are_skipped_and_named_in_a_warning(self, cloud, tenant, db, checkpoints) -> None:
         tenant.add_user("u-ana", "ana@acme.com", "Ana").by_token[None] = page([], delta_link=delta_link("u-ana", "D1"))
@@ -2863,6 +3004,93 @@ class TestRunActionItems:
 
         assert codes(connector.last_action_items) == ["sharepoint_permission_missing"]
         assert connector.last_action_items[0].severity == "error"
+
+
+class TestReusedAddressOutsideAUserSync:
+    """bo@acme.com was re-used: a new account (u-bo-new) holds it, and the sharing lists still name the deleted one
+    (u-bo-old). A webhook or a reindex in a process that ran no user sync yet must not write that grant."""
+
+    @staticmethod
+    async def fresh_connector(db: FakeRecordsDb, checkpoints: FakeCheckpointStore, saved: object = None) -> OneDriveConnector:
+        from app.connectors.core.base.data_processor.source_accounts import (
+            source_accounts_key,
+        )
+
+        connector = await ready_connector(db, checkpoints)
+        connector.source_accounts.config_service = connector.config_service    # one service, as in production
+        connector.config_service.values[source_accounts_key(CONNECTOR_ID)] = (
+            {"withdrawn": {}, "reused": {"bo@acme.com": "u-bo-new"}} if saved is None else saved
+        )
+        return connector
+
+    def shared_with_old_bo(self, tenant: Tenant) -> TokenFeed:
+        feed = tenant.add_user("u-ana", "ana@acme.com", "Ana")
+        feed.by_token[None] = page([drive_item("f1", "one.pdf", shared=True)], delta_link=delta_link("u-ana", "D1"))
+        tenant.share("f1", [user_grant("u-ana", "ana@acme.com", "owner"), user_grant("u-bo-old", "bo@acme.com"),
+                            user_grant("u-bo-new", "bo@acme.com", "write")])
+        return feed
+
+    async def test_a_webhook_sync_writes_only_the_grant_to_the_account_that_holds_the_address(self, cloud, tenant, db, checkpoints) -> None:
+        self.shared_with_old_bo(tenant)
+        connector = await self.fresh_connector(db, checkpoints)
+
+        await connector.handle_webhook_notification({"resource": "users/u-ana/drive/root", "changeType": "updated"})
+
+        assert {(p.external_id, p.email) for p in db.record_permissions["f1"]} == {
+            ("u-ana", "ana@acme.com"), ("u-bo-new", "bo@acme.com")}
+
+    async def test_a_reindex_writes_no_grant_to_the_deleted_account(self, cloud, tenant, db, checkpoints) -> None:
+        self.shared_with_old_bo(tenant)
+        tenant.share("f1", [user_grant("u-ana", "ana@acme.com", "owner")])
+        await (await ready_connector(db, checkpoints)).run_sync()          # an earlier process synced the file
+        tenant.share("f1", [user_grant("u-ana", "ana@acme.com", "owner"), user_grant("u-bo-old", "bo@acme.com"),
+                            user_grant("u-bo-new", "bo@acme.com", "write")])
+        cloud.on("GET", f"/v1.0/drives/{DRIVE}/items/f1", drive_item("f1", "one.pdf", etag="v2", shared=True))
+        connector = await self.fresh_connector(db, checkpoints)
+
+        await connector.reindex_records([db.records["f1"]])
+
+        # u-bo-new's grant is new since the first sync: the reindex rewrote the grants, without u-bo-old's.
+        assert {(p.external_id, p.email) for p in db.record_permissions["f1"]} == {
+            ("u-ana", "ana@acme.com"), ("u-bo-new", "bo@acme.com")}
+
+    async def test_a_state_that_cannot_be_read_writes_nothing(self, cloud, tenant, db, checkpoints) -> None:
+        self.shared_with_old_bo(tenant)
+        connector = await self.fresh_connector(db, checkpoints)
+        real_get = connector.config_service.get_config
+
+        async def get_config(path: str, *args: object, **kwargs: object) -> object:
+            if path.endswith("/sourceAccounts"):
+                raise RuntimeError("store down")
+            return await real_get(path, *args, **kwargs)
+
+        connector.config_service.get_config = get_config
+
+        await connector.handle_webhook_notification({"resource": "users/u-ana/drive/root", "changeType": "updated"})
+
+        assert "f1" not in db.record_permissions
+
+    async def test_a_page_whose_account_state_cannot_be_read_is_held_and_its_new_file_written_later(
+        self, cloud, tenant, db, checkpoints,
+    ) -> None:
+        self.shared_with_old_bo(tenant)
+        connector = await self.fresh_connector(db, checkpoints)
+        real_get = connector.config_service.get_config
+
+        async def get_config(path: str, *args: object, **kwargs: object) -> object:
+            if path.endswith("/sourceAccounts"):
+                raise RuntimeError("store down")
+            return await real_get(path, *args, **kwargs)
+
+        connector.config_service.get_config = get_config
+        await connector.handle_webhook_notification({"resource": "users/u-ana/drive/root", "changeType": "updated"})
+        assert (drive_checkpoint(checkpoints) or {}).get("deltaLink") is None, "the page is not passed over"
+
+        connector.config_service.get_config = real_get
+        await connector.handle_webhook_notification({"resource": "users/u-ana/drive/root", "changeType": "updated"})
+
+        assert "f1" in db.records
+        assert drive_checkpoint(checkpoints)["deltaLink"] == delta_link("u-ana", "D1")
 
 
 RECORDS, RECORD_GROUPS, USER_GROUPS = (

@@ -28,6 +28,9 @@ from tests.support.agent_routes import (
     make_client,
     user_key,
 )
+from tests.support.edition import (
+    org_wide_service_account_agents,  # noqa: F401 - fixture
+)
 
 if TYPE_CHECKING:
     from fastapi.testclient import TestClient
@@ -40,6 +43,7 @@ def graph() -> InMemoryGraph:
     g = InMemoryGraph()
     g.add_agent("private", "alice", description="alice only")
     g.add_agent("shared", "alice", share_with_org=True)
+    g.add_apps("c1", "conn-1", "conn-2", "conn-owner-only")
     return g
 
 
@@ -178,6 +182,7 @@ class TestReadAgent:
         assert agent["models"][1]["provider"] == "unknown"
 
 
+@pytest.mark.usefixtures("org_wide_service_account_agents")
 class TestUpdateAgent:
     def test_owner_can_rename(self, client, graph) -> None:
         response = client.put(
@@ -403,7 +408,7 @@ class TestUpdateAttachments:
     def test_failed_toolset_save_keeps_the_old_toolsets(
         self, client, graph, failing, collection, how, rollback_undoes_writes,
     ) -> None:
-        graph.rollback_undoes_writes = rollback_undoes_writes
+        graph.rollback_undoes_writes = graph.honours_explicit = rollback_undoes_writes
         self._seed_toolset(graph)
         real = getattr(graph, failing)
 
@@ -445,7 +450,7 @@ class TestUpdateAttachments:
     def test_failure_between_old_unlinks_finishes_on_the_new_toolsets(
         self, client, graph, rollback_undoes_writes,
     ) -> None:
-        graph.rollback_undoes_writes = rollback_undoes_writes
+        graph.rollback_undoes_writes = graph.honours_explicit = rollback_undoes_writes
         self._seed_toolset(graph)
         graph.add_node("agentToolsets", {"_key": "ts-old2", "name": "github"})
         graph.add_edge("agentHasToolset", {"_from": f"{AGENTS}/private", "_to": "agentToolsets/ts-old2"})
@@ -479,7 +484,7 @@ class TestUpdateAttachments:
     def test_failure_removing_old_nodes_keeps_the_new_toolsets_linked(
         self, client, graph, rollback_undoes_writes,
     ) -> None:
-        graph.rollback_undoes_writes = rollback_undoes_writes
+        graph.rollback_undoes_writes = graph.honours_explicit = rollback_undoes_writes
         self._seed_toolset(graph)
         real = graph.delete_nodes
         failed: list[str] = []
@@ -504,7 +509,7 @@ class TestUpdateAttachments:
 
     @pytest.mark.parametrize("rollback_undoes_writes", [True, False], ids=["transactional", "auto_commit"])
     def test_failed_removal_of_every_toolset_keeps_them(self, client, graph, rollback_undoes_writes) -> None:
-        graph.rollback_undoes_writes = rollback_undoes_writes
+        graph.rollback_undoes_writes = graph.honours_explicit = rollback_undoes_writes
         self._seed_toolset(graph)
         graph.fail("delete_all_edges_for_node")
 
@@ -517,7 +522,7 @@ class TestUpdateAttachments:
     def test_removing_every_toolset_still_cleans_up_when_old_nodes_fail_to_delete(
         self, client, graph, rollback_undoes_writes,
     ) -> None:
-        graph.rollback_undoes_writes = rollback_undoes_writes
+        graph.rollback_undoes_writes = graph.honours_explicit = rollback_undoes_writes
         self._seed_toolset(graph)
         real = graph.delete_nodes
         failed: list[str] = []
@@ -593,6 +598,7 @@ class TestUpdateAttachments:
     def test_knowledge_is_replaced(self, client, graph) -> None:
         graph.add_node("agentKnowledge", {"_key": "kn-old", "connectorId": "old"})
         graph.add_edge("agentHasKnowledge", {"_from": f"{AGENTS}/private", "_to": "agentKnowledge/kn-old"})
+        graph.let_open("alice", "g1")
         response = client.put("/api/v1/agent/private", headers=as_user("alice"), json={"knowledge": [
             {"connectorId": "conn-1", "filters": '{"recordGroups": ["g1"]}'},
             {"connectorId": "  "},
@@ -608,7 +614,7 @@ class TestUpdateAttachments:
     def test_failed_knowledge_save_keeps_the_old_knowledge(
         self, client, graph, failing, how, rollback_undoes_writes,
     ) -> None:
-        graph.rollback_undoes_writes = rollback_undoes_writes
+        graph.rollback_undoes_writes = graph.honours_explicit = rollback_undoes_writes
         graph.add_node("agentKnowledge", {"_key": "kn-old", "connectorId": "old"})
         graph.add_edge("agentHasKnowledge", {"_from": f"{AGENTS}/private", "_to": "agentKnowledge/kn-old"})
         real = getattr(graph, failing)
@@ -636,7 +642,7 @@ class TestUpdateAttachments:
     def test_failed_removal_of_old_knowledge_leaves_exactly_the_old_knowledge(
         self, client, graph, rollback_undoes_writes,
     ) -> None:
-        graph.rollback_undoes_writes = rollback_undoes_writes
+        graph.rollback_undoes_writes = graph.honours_explicit = rollback_undoes_writes
         graph.add_node("agentKnowledge", {"_key": "kn-old", "connectorId": "old"})
         graph.add_edge("agentHasKnowledge", {"_from": f"{AGENTS}/private", "_to": "agentKnowledge/kn-old"})
         real = graph.delete_all_edges_for_node
@@ -672,7 +678,7 @@ class TestUpdateAttachments:
         self, client, graph, rollback_undoes_writes,
     ) -> None:
         # Auto-commit Neo4j: the old links are already gone, so the new set is all the agent has.
-        graph.rollback_undoes_writes = rollback_undoes_writes
+        graph.rollback_undoes_writes = graph.honours_explicit = rollback_undoes_writes
         self._seed_two_old(graph)
         real = graph.delete_nodes
 
@@ -697,7 +703,7 @@ class TestUpdateAttachments:
     def test_failure_between_old_link_removals_finishes_on_the_new_set(
         self, client, graph, rollback_undoes_writes,
     ) -> None:
-        graph.rollback_undoes_writes = rollback_undoes_writes
+        graph.rollback_undoes_writes = graph.honours_explicit = rollback_undoes_writes
         self._seed_two_old(graph)
         real = graph.delete_all_edges_for_node
         failed: list[str] = []
@@ -725,7 +731,7 @@ class TestUpdateAttachments:
     def test_new_knowledge_that_could_not_be_linked_is_not_left_behind(
         self, client, graph, rollback_undoes_writes,
     ) -> None:
-        graph.rollback_undoes_writes = rollback_undoes_writes
+        graph.rollback_undoes_writes = graph.honours_explicit = rollback_undoes_writes
         real = graph.batch_create_edges
 
         async def fail_links(edges: list[dict], collection: str, transaction: str | None = None) -> bool:
@@ -744,7 +750,7 @@ class TestUpdateAttachments:
     def test_removing_all_knowledge_still_cleans_up_when_old_nodes_fail_to_delete(
         self, client, graph, rollback_undoes_writes,
     ) -> None:
-        graph.rollback_undoes_writes = rollback_undoes_writes
+        graph.rollback_undoes_writes = graph.honours_explicit = rollback_undoes_writes
         self._seed_two_old(graph)
         real = graph.delete_nodes
         failed: list[str] = []
@@ -964,27 +970,7 @@ class TestUsageLookups:
         assert c.get("/api/v1/agent/web-search-usage/bing", headers=as_user("alice")).json()["agents"] == []
 
 
-class TestServiceAccountInternalRoute:
-    def test_service_account_agent_in_callers_org(self, graph) -> None:
-        graph.nodes[AGENTS]["shared"]["isServiceAccount"] = True
-        c, _ = make_client(graph)
-        response = c.get("/api/v1/agent/shared/internal/service-account", headers=as_user("bob"))
-        assert response.status_code == 200
-        assert response.json()["isServiceAccount"] is True
-
-    def test_regular_agent_is_refused(self, client) -> None:
-        response = client.get("/api/v1/agent/shared/internal/service-account", headers=as_user("bob"))
-        assert response.status_code == 403
-
-    def test_other_org_gets_the_same_answer_as_a_missing_agent(self, graph) -> None:
-        graph.nodes[AGENTS]["shared"]["isServiceAccount"] = True
-        c, _ = make_client(graph)
-        other_org = c.get("/api/v1/agent/shared/internal/service-account", headers=as_user("mallory"))
-        missing = c.get("/api/v1/agent/nope/internal/service-account", headers=as_user("mallory"))
-        assert other_org.status_code == missing.status_code == 404
-        assert other_org.json() == missing.json()
-
-
+@pytest.mark.usefixtures("org_wide_service_account_agents")
 class TestCreateAgent:
     def test_creator_and_org_come_from_the_caller(self, client, graph) -> None:
         response = client.post("/api/v1/agent/create", headers=as_user("alice"), json={
@@ -1638,14 +1624,19 @@ class TestUnboundServiceAgentKnowledgeByNonOwner:
         assert response.status_code == 200
         assert asked == []
 
-    def test_a_bound_service_agent_is_not_limited(self, client, service_agent, monkeypatch) -> None:
-        """A bound agent searches as its service account, not as the owner."""
+    def test_a_bound_service_agent_takes_what_the_editor_can_open(self, client, service_agent, monkeypatch) -> None:
+        """A bound agent searches as its service account, not as the owner, so an editor may give it what they can open."""
         service_agent.nodes[AGENTS]["shared"]["serviceAccountUserId"] = "u-account"
+        service_agent.let_open("bob", "conn-owner-only", "g9")
         asked = self._role(monkeypatch, CallerRole(CallerRoleStatus.VALID, "member"))
+        kept, added = self.ADDED["knowledge"]
 
-        response = client.put("/api/v1/agent/shared", headers=as_user("bob"), json=self.ADDED)
+        response = client.put("/api/v1/agent/shared", headers=as_user("bob"), json={
+            "knowledge": [kept, {**added, "filters": {"recordGroups": ["g9"]}}],
+        })
 
         assert response.status_code == 200
+        assert self._connectors(service_agent) == {"conn-1", "conn-owner-only"}
         assert asked == []
 
     def test_a_regular_agent_is_not_limited(self, client, service_agent, monkeypatch) -> None:

@@ -2,7 +2,9 @@
  * Main's notification repository in memory, as its Mongo and PostgreSQL implementations behave: newest first by
  * (createdAt, id), `limit + 1` rows, archived only when asked for, deleted never; every call scoped to its person.
  */
+import { RUN_NOTICE_TYPES } from '../../../../src/libs/repositories/notification/types';
 import type {
+  InsertNewResult,
   NewNotification,
   NotificationRepository,
   NotificationRow,
@@ -35,6 +37,34 @@ export class FakeNotifications implements NotificationRepository {
     return Promise.all(rows.map((row) => this.insert(row)));
   }
 
+  async invalidPaths(): Promise<string[]> {
+    return [];
+  }
+
+  /** A row whose recipient already has its `dedupeKey`, or whose `_id` the org already has, was delivered before. */
+  async insertNew(rows: readonly NewNotification[]): Promise<InsertNewResult> {
+    const inserted: NotificationRow[] = [];
+    let duplicates = 0;
+    for (const row of rows) {
+      const { _id: id, dedupeKey } = row as { _id?: unknown; dedupeKey?: unknown };
+      const taken = this.rows.some(
+        (r) =>
+          r.orgId === row.orgId &&
+          ((typeof id === 'string' && r._id === id) ||
+            (dedupeKey !== undefined && r.assignedTo === row.assignedTo && r.dedupeKey === dedupeKey)),
+      );
+      if (taken) duplicates += 1;
+      else inserted.push(await this.insert(row));
+    }
+    return { inserted, duplicates, refused: [] };
+  }
+
+  async deleteByIds(orgId: string, ids: readonly string[]): Promise<number> {
+    const before = this.rows.length;
+    this.rows.splice(0, this.rows.length, ...this.rows.filter((r) => r.orgId !== orgId || !ids.includes(r._id)));
+    return before - this.rows.length;
+  }
+
   async exists(scope: NotificationScope, id: string): Promise<boolean> {
     return this.rows.some((r) => r.orgId === scope.orgId && r.assignedTo === scope.userId && r._id === id);
   }
@@ -42,6 +72,13 @@ export class FakeNotifications implements NotificationRepository {
   private mine(scope: NotificationScope): NotificationRow[] {
     return this.rows
       .filter((r) => r.orgId === scope.orgId && r.assignedTo === scope.userId && !r.isDeleted)
+      .filter(
+        (r) =>
+          scope.onlySources === undefined ||
+          scope.onlySources.includes(String(r.payload?.['connectorId'])) ||
+          !(/^(CONNECTOR_|collection\.)/.test(r.type) || ['Connector Service', 'Indexing Service'].includes(String(r.originService))),
+      )
+      .filter((r) => !(scope.withoutRuns && new RegExp(RUN_NOTICE_TYPES).test(r.type)))
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || (a._id < b._id ? 1 : -1));
   }
 

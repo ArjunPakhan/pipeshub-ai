@@ -31,6 +31,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
+from fastapi.responses import Response
+
+from tests.support.config_double import bridge_cas
 
 _ROUTER = "app.connectors.api.router"
 
@@ -140,7 +143,9 @@ class TestApplyTenantToMicrosoftOAuthUrl:
 
 class TestGetSecretOAuthFieldNames:
     def test_registry_returns_fields(self):
-        from app.connectors.api.router import _get_secret_oauth_field_names_from_registry
+        from app.connectors.api.router import (
+            _get_secret_oauth_field_names_from_registry,
+        )
 
         mock_field1 = MagicMock(is_secret=True)
         mock_field1.name = "clientSecret"
@@ -160,7 +165,9 @@ class TestGetSecretOAuthFieldNames:
         assert "clientId" not in result
 
     def test_no_config_returns_default(self):
-        from app.connectors.api.router import _get_secret_oauth_field_names_from_registry
+        from app.connectors.api.router import (
+            _get_secret_oauth_field_names_from_registry,
+        )
 
         mock_registry = MagicMock()
         mock_registry.get_config.return_value = None
@@ -173,7 +180,9 @@ class TestGetSecretOAuthFieldNames:
         assert "clientSecret" in result
 
     def test_exception_returns_default(self):
-        from app.connectors.api.router import _get_secret_oauth_field_names_from_registry
+        from app.connectors.api.router import (
+            _get_secret_oauth_field_names_from_registry,
+        )
 
         mock_mod = MagicMock()
         mock_mod.get_oauth_config_registry = MagicMock(side_effect=RuntimeError("fail"))
@@ -209,7 +218,7 @@ class TestStreamArtifactFromStorage:
         cs.get_config = AsyncMock(return_value={"storage": {"endpoint": "http://store"}})
 
         with patch(f"{_ROUTER}.generate_jwt", new_callable=AsyncMock, return_value="tok"), \
-             patch(f"{_ROUTER}.make_api_call", new_callable=AsyncMock, return_value={"data": b"imgbytes"}):
+             patch(f"{_ROUTER}.relay_stored_file", new_callable=AsyncMock, return_value=Response(content=b"imgbytes")):
             result = await _stream_artifact_from_storage(record, "o1", cs)
         assert result.body == b"imgbytes"
 
@@ -223,15 +232,15 @@ class TestStreamArtifactFromStorage:
         cs.get_config = AsyncMock(return_value={"storage": {"endpoint": "http://store"}})
 
         with patch(f"{_ROUTER}.generate_jwt", new_callable=AsyncMock, return_value="tok"), \
-             patch(f"{_ROUTER}.make_api_call", new_callable=AsyncMock,
-                   return_value={"data": {"data": [65, 66, 67]}}):
+             patch(f"{_ROUTER}.relay_stored_file", new_callable=AsyncMock, return_value=Response(content=b"ABC")) as relay:
             result = await _stream_artifact_from_storage(record, "o1", cs)
         assert result.body == b"ABC"
+        assert relay.await_args.args[0].endswith("/api/v1/document/internal/ext-1/buffer")
 
     @pytest.mark.asyncio
     async def test_pdf_conversion_path(self):
-        from app.connectors.api.router import _stream_artifact_from_storage
         from app.config.constants.arangodb import MimeTypes
+        from app.connectors.api.router import _stream_artifact_from_storage
         record = MagicMock()
         record.external_record_id = "ext-1"
         record.mime_type = "application/vnd.ms-powerpoint"
@@ -253,8 +262,8 @@ class TestStreamArtifactFromStorage:
 
     @pytest.mark.asyncio
     async def test_pdf_conversion_error(self):
-        from app.connectors.api.router import _stream_artifact_from_storage
         from app.config.constants.arangodb import MimeTypes
+        from app.connectors.api.router import _stream_artifact_from_storage
         record = MagicMock()
         record.external_record_id = "ext-1"
         record.mime_type = "application/vnd.ms-powerpoint"
@@ -978,7 +987,7 @@ class TestUpdateOAuthConfigNameBranch:
             "config": {"clientId": "new-id"},
         })
 
-        cs = AsyncMock()
+        cs = bridge_cas(AsyncMock())
         cs.get_config = AsyncMock(return_value=configs)
         cs.set_config = AsyncMock()
 
@@ -1010,7 +1019,7 @@ class TestUpdateOAuthConfigNameBranch:
         request.headers.get = lambda k, d=None: {}.get(k, d)
         request.json = AsyncMock(return_value={})
 
-        cs = AsyncMock()
+        cs = bridge_cas(AsyncMock())
         cs.get_config = AsyncMock(return_value=configs)
         cs.set_config = AsyncMock()
 
@@ -1112,7 +1121,7 @@ class TestReindexConnectorKbAuth:
         
         assert result["success"] is True
         assert kafka.publish_event.called
-        graph_provider.get_user_kb_permission.assert_called_once_with("kb1", "u2")
+        graph_provider.get_user_kb_permission.assert_called_once_with("kb1", "u2", org_id="o1")
 
     @pytest.mark.asyncio
     async def test_kb_reindex_reader_success(self):
@@ -1155,7 +1164,7 @@ class TestReindexConnectorKbAuth:
 
     @pytest.mark.asyncio
     async def test_kb_reindex_no_permission_denied(self):
-        """User with no KB role cannot reindex."""
+        """User with no KB role cannot reindex: answered as an unknown id (test_reindex_connector_same_answer.py)."""
         from app.connectors.api.router import reindex_connector
         
         request = MagicMock()
@@ -1188,8 +1197,7 @@ class TestReindexConnectorKbAuth:
                 kafka_service=kafka,
             )
         
-        assert exc.value.status_code == 403
-        assert "Insufficient KB permissions" in exc.value.detail
+        assert exc.value.status_code == 404
 
     @pytest.mark.asyncio
     async def test_non_kb_connector_registry_miss_404(self):

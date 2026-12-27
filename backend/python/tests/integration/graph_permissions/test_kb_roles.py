@@ -189,7 +189,7 @@ async def test_the_role_filter_uses_the_role_as_read(store) -> None:
     ("Alpha team only", "WRITER"),
 ])
 async def test_the_single_collection_role_matches_the_listing(store, name, expected) -> None:
-    assert await store.provider.get_user_kb_permission(_kb_id(name), USER) == expected
+    assert await store.provider.get_user_kb_permission(_kb_id(name), USER, org_id=ORG) == expected
 
 
 async def _load_odd(store, nodes: list[dict], edges: list[dict]) -> bool:
@@ -225,7 +225,7 @@ async def test_an_unrecognised_direct_role_is_no_access(store, role, team_reader
     if not await _load_odd(store, *_odd_graph(role, team_reader)):
         return
     expected = "READER" if team_reader else None
-    assert await store.provider.get_user_kb_permission("kbr-odd", USER) == expected
+    assert await store.provider.get_user_kb_permission("kbr-odd", USER, org_id=ORG) == expected
     roles, _, _ = await _listed(store.provider)
     if expected is None:
         assert "odd" not in roles
@@ -240,7 +240,7 @@ async def test_an_unrecognised_direct_role_opens_no_collection_or_record(store, 
         return
     provider = store.provider
 
-    accessible = await provider._get_accessible_kb_ids("kbr-m")
+    accessible = await provider._get_accessible_kb_ids("kbr-m", ORG)
     assert "kbr-ok" in accessible and "kbr-odd" not in accessible
     mapped = await provider._get_kb_virtual_ids("kbr-m", ORG, raise_on_error=True)
     assert "kbr-ok-v" in mapped and "kbr-odd-v" not in mapped
@@ -285,6 +285,27 @@ async def test_the_owner_count_counts_users_only(store) -> None:
     let the last real owner be demoted."""
     assert await store.provider.count_kb_owners(_kb_id("writer-direct-reader-team")) == 0
     assert await store.provider.count_kb_owners(_kb_id("hidden")) == 1
+
+
+async def test_only_active_users_count_as_owners(store) -> None:
+    """A removed or deactivated owner manages nothing. A user stored without either field is active."""
+    people = {
+        "kbr-on": {"isActive": True, "isDisabled": False}, "kbr-old": {}, "kbr-off": {"isActive": True, "isDisabled": True},
+        "kbr-gone": {"isActive": False},
+    }
+    kb, team = "kbr-owned", "kbr-owned-team"
+    nodes = [_org(_node("User", key, userId=f"{key}-m", email=f"{key}@example.com", fullName=key, **state)) for key, state in people.items()]
+    nodes += [_org(app(kb, "owned", connector=KB, app_group="Local Storage", scope="personal")), _org(_node("Teams", team, name=team))]
+    await store.load(nodes, [perm(key, to, role="OWNER") for key in people for to in (kb, team)])
+    provider = store.provider
+
+    assert await provider.count_kb_owners(kb) == 2
+    assert await provider.count_kb_owners(kb, besides=["kbr-off", "kbr-on"]) == 1
+    info = await provider.get_team_owner_removal_info(team, ["kbr-on", "kbr-off"])
+    assert (sorted(info["owners_being_removed"]), info["total_owner_count"], info["inactive_owners"]) == (["kbr-off", "kbr-on"], 2, ["kbr-off"])
+    roles = await provider.get_team_permissions_and_owner_count(team, list(people))
+    assert (roles["owner_count"], sorted(roles["inactive_owners"])) == (2, ["kbr-gone", "kbr-off"])
+    assert roles["permissions"] == dict.fromkeys(people, "OWNER")
 
 
 @pytest.mark.parametrize(("name", "expected"), [

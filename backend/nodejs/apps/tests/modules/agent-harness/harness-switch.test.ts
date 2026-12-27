@@ -127,7 +127,6 @@ describe('R50-OFF the harness switch on the routes', () => {
       'MODEL_ACCOUNTS_PREFIX',
       'AGENT_HARNESS_ADMIN_PREFIX',
       'AGENT_HARNESS_RUNS_PREFIX',
-      'SCHEDULES_PREFIX',
       'INBOX_PREFIX',
     ]) {
       expect(
@@ -135,6 +134,24 @@ describe('R50-OFF the harness switch on the routes', () => {
         family,
       ).to.be.greaterThan(guard);
     }
+    // ADR-SCH-02 D1: scheduling is not the harness's: served on every install, ahead of the namespace's guard.
+    for (const family of ['SCHEDULES_PREFIX', 'TRIGGERS_PREFIX']) {
+      const at = source.search(new RegExp(`this\\.app\\.use\\( ?${family},`));
+      expect(at, family).to.be.greaterThan(0);
+      expect(at, family).to.be.lessThan(guard);
+    }
+    for (const factory of ['createScheduleRouter', 'createTriggerRouter']) {
+      expect(source.replace(/\s+/g, ''), factory).to.include(
+        `${factory}(this.esAgentContainer)`,
+      );
+      expect(source.replace(/\s+/g, ''), factory).to.not.include(
+        `whenHarnessSwitchedOn(${factory}(`,
+      );
+    }
+    // Listing and revoking a publication ahead of the guard; making one after it, behind the switch.
+    const publications = 'createPublicationRouter(this.esAgentContainer';
+    expect(source.indexOf(`${publications}, { existingOnly: true })`)).to.be.within(1, guard);
+    expect(source.indexOf(`whenHarnessSwitchedOn(${publications}))`)).to.be.greaterThan(guard);
     const unmatched = source.indexOf(
       'this.app.use(AGENT_HARNESS_API_PREFIX, harnessNamespaceUnmatched)',
     );
@@ -152,7 +169,6 @@ describe('R50-OFF the harness switch on the routes', () => {
       'createChatHarnessSessionRouter',
       'createAgentHarnessSessionRouter',
       'createAgentConfigRouter',
-      'createScheduleRouter',
       'createInboxRouter',
       'createAgentHarnessRunsRouter',
     ]) {

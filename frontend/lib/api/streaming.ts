@@ -33,6 +33,7 @@ import {
   STREAM_ERROR_MESSAGES,
   StreamError,
   StreamIdleError,
+  sessionExpiredError,
   streamFailure,
   streamHttpError,
 } from './stream-errors';
@@ -40,13 +41,18 @@ import {
   isTokenExpired,
   isRefreshInProgress,
   refreshOrSignOut,
+  accountChanged,
   sessionOver,
 } from './token-refresh';
+import { quietStop, renewForRefusedStream } from './app-session-renewal';
+import { captureSession } from './session-cache';
 import { getApiBaseUrl } from '@/lib/utils/api-base-url';
 import { streamingFetch, isElectron } from '@/lib/electron';
 import { generateRequestId } from '@/lib/utils/request-id';
 import { uiLanguageHeader } from './ui-language';
+import { i18n } from '@/lib/i18n';
 import { busyMessage, parseRetryAfter } from './api-error';
+import { noteSettingsSaved, watchSetupResponse } from './setup-required';
 import { sessionUnavailableMessage } from './session-notice';
 
 /**
@@ -71,8 +77,6 @@ export function streamClientHeaders(): Record<string, string> {
 // backend, so the API is always same-origin and an empty prefix is correct.
 // Override with `NEXT_PUBLIC_API_BASE_URL` at build time for split deployments.
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? '';
-
-const SESSION_EXPIRED_MESSAGE = STREAM_ERROR_MESSAGES.sessionExpired;
 
 /**
  * Error thrown when an upload fails at the HTTP layer — i.e. the request is
@@ -130,7 +134,7 @@ async function readUploadHttpError(response: Response): Promise<UploadHttpError>
   if (!message) {
     message = [429, 503, 504].includes(response.status)
       ? busyMessage(parseRetryAfter(retryAfter))
-      : "The upload didn't go through. Please try again, and if it keeps failing, contact your admin.";
+      : i18n.t('apiError.uploadFailed');
   }
   return new UploadHttpError({ status: response.status, message, code, retryAfter });
 }
@@ -147,7 +151,9 @@ async function readUploadHttpError(response: Response): Promise<UploadHttpError>
  *
  * Returns the token (possibly refreshed), or `{ sessionExpired: true }` when
  * the refresh failed (the person has been signed out) or the session ended
- * while it was out. Caller should `onError` and bail.
+ * while it was out. Caller should `onError` and bail. Throws an `AbortError`
+ * (a quiet stop) when the refresh handed over another account's token: the
+ * stream is never sent as them.
  */
 async function ensureFreshToken(): Promise<
   { token: string | null; sessionExpired: false } | { token: null; sessionExpired: true }
@@ -158,17 +164,42 @@ async function ensureFreshToken(): Promise<
   }
 
   if (isRefreshInProgress() || isTokenExpired(token)) {
-    const outcome = await refreshOrSignOut();
+    const outcome = await refreshOrSignOut(token);
     if (sessionOver(outcome)) {
       return { token: null, sessionExpired: true };
     }
     // No answer keeps the token we have; one that has run out fails this stream, not the session.
     if (outcome === 'unreachable' && isTokenExpired(token, 0)) throw new StreamError(sessionUnavailableMessage());
-    token = useAuthStore.getState().accessToken;
+    // Read and checked in one step: the store may have changed since refreshOrSignOut checked it.
+    const refreshed = useAuthStore.getState().accessToken;
+    if (outcome === 'account-changed' || accountChanged(token, refreshed)) {
+      const stop = new Error('The signed-in account changed.');
+      stop.name = 'AbortError';
+      throw stop;
+    }
+    token = refreshed;
   }
 
   return { token, sessionExpired: false };
 }
+
+/**
+ * Throws what `renewForRefusedStream` said about a refused stream; returns for any other refusal. Not
+ * async, and called in the step the renewal ends in, so a sign-out cannot come between the check of
+ * `live` and the caller hearing it. The words are shown as they are (`serverText`), without the
+ * refusal's code, which screens word as "sign in again".
+ */
+function throwIfRenewed(
+  message: string | null,
+  live: () => boolean,
+  asError: (message: string) => Error,
+): void {
+  if (!message) return;
+  throw live() ? asError(message) : quietStop();
+}
+
+const renewedStreamError = (status: number) => (message: string): Error =>
+  new StreamError(message, status, undefined, { serverText: true });
 
 export interface StreamingOptions {
   onChunk: (chunk: string) => void;
@@ -195,9 +226,10 @@ export async function streamRequest(
   try {
     const { token, sessionExpired } = await ensureFreshToken();
     if (sessionExpired) {
-      onError(new Error(SESSION_EXPIRED_MESSAGE));
+      onError(sessionExpiredError());
       return;
     }
+    const current = captureSession();
 
     const requestInit: RequestInit = {
       method: 'POST',
@@ -216,8 +248,12 @@ export async function streamRequest(
       : await fetch(`${API_BASE_URL}${url}`, requestInit);
 
     if (!response.ok) {
+      const live = () => current() && !signal?.aborted;
+      throwIfRenewed(await renewForRefusedStream(response, token, live), live, renewedStreamError(response.status));
+      await watchSetupResponse(response);
       throw await streamHttpError(response);
     }
+    noteSettingsSaved(url, body);
     responseStarted = true;
 
     const reader = response.body?.getReader();
@@ -277,7 +313,15 @@ export interface SSEEvent<T = unknown> {
 export interface SSEStreamingOptions<T = unknown> {
   onEvent: (event: SSEEvent<T>) => void;
   onError: (error: Error) => void;
+  /** Called once with the response of a successful request, before its body is read. */
+  onResponse?: (response: Response) => void;
   signal?: AbortSignal;
+  /** POST unless the route answers another method with a stream (`PUT /ai-mode`). */
+  method?: 'POST' | 'PUT';
+  /** Called for every chunk of the body, comments (`: keep-alive`) included: proof the stream is alive. */
+  onChunk?: () => void;
+  /** Called just before the request is handed to `fetch`: a failure before it means nothing was sent. */
+  onRequest?: () => void;
 }
 
 /**
@@ -380,18 +424,19 @@ export async function streamSSERequest<T = unknown>(
   body: Record<string, unknown>,
   options: SSEStreamingOptions<T>
 ): Promise<void> {
-  const { onEvent, onError, signal } = options;
+  const { onEvent, onError, onResponse, onChunk, onRequest, signal, method = 'POST' } = options;
 
   let responseStarted = false;
   try {
     const { token, sessionExpired } = await ensureFreshToken();
     if (sessionExpired) {
-      onError(new Error(SESSION_EXPIRED_MESSAGE));
+      onError(sessionExpiredError());
       return;
     }
+    const current = captureSession();
 
     const requestInit: RequestInit = {
-      method: 'POST',
+      method,
       headers: {
         'x-request-id': generateRequestId(),
         ...streamClientHeaders(),
@@ -404,14 +449,20 @@ export async function streamSSERequest<T = unknown>(
       signal,
     };
 
+    onRequest?.();
     const response = isElectron()
       ? await streamingFetch(`${getApiBaseUrl()}${url}`, requestInit)
       : await fetch(`${API_BASE_URL}${url}`, requestInit);
 
     if (!response.ok) {
+      const live = () => current() && !signal?.aborted;
+      throwIfRenewed(await renewForRefusedStream(response, token, live), live, renewedStreamError(response.status));
+      // A regenerate or an answer to a card can be refused for missing setup too.
+      await watchSetupResponse(response);
       throw await streamHttpError(response, CHAT_STREAM_ERROR_MESSAGES);
     }
     responseStarted = true;
+    onResponse?.(response);
 
     const reader = response.body?.getReader();
     if (!reader) {
@@ -424,6 +475,7 @@ export async function streamSSERequest<T = unknown>(
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      onChunk?.();
 
       buffer += decoder.decode(value, { stream: true });
 
@@ -512,10 +564,6 @@ function idleWatchdog(signal: AbortSignal | undefined, idleTimeoutMs: number | u
   };
 }
 
-/** Shown per file in the upload tracker when the server goes quiet mid-stream. */
-export const UPLOAD_STALLED_MESSAGE =
-  'PipesHub stopped responding before this upload finished. Please upload these files again.';
-
 /**
  * POST a multipart upload and consume its Server-Sent Events response. The KB
  * upload endpoints stream a per-file outcome (`file:succeeded` / `file:failed`)
@@ -552,9 +600,10 @@ export async function streamSSEUpload<T = unknown>(
   try {
     const { token, sessionExpired } = await ensureFreshToken();
     if (sessionExpired) {
-      onError(new Error(SESSION_EXPIRED_MESSAGE));
+      onError(sessionExpiredError());
       return;
     }
+    const current = captureSession();
 
     const requestInit: RequestInit = {
       method: 'POST',
@@ -582,10 +631,16 @@ export async function streamSSEUpload<T = unknown>(
       : await fetch(`${API_BASE_URL}${url}`, requestInit);
 
     if (!response.ok) {
+      const live = () => current() && !signal?.aborted;
+      throwIfRenewed(await renewForRefusedStream(response, token, live), live,
+        (message) => new UploadHttpError({ status: response.status, message }));
       // Rate limit / payload-too-large / 5xx arrive as a normal JSON response
       // (the rate limiter short-circuits before the SSE handler). Surface the
       // server's exact error so the user knows the real cause.
-      throw await readUploadHttpError(response);
+      const refused = await readUploadHttpError(response.clone());
+      // `fetch` skips the API client, so the setup card is opened here.
+      await watchSetupResponse(response);
+      throw refused;
     }
 
     responseStarted = true;
@@ -635,7 +690,8 @@ export async function streamSSEUpload<T = unknown>(
       return;
     }
     if (watchdog.timedOut()) {
-      onError(new StreamError(UPLOAD_STALLED_MESSAGE));
+      // Shown per file in the upload tracker.
+      onError(new StreamError(i18n.t('apiError.stream.uploadStalled')));
       return;
     }
     // External (caller) abort — silent, like the other streamers.
@@ -669,9 +725,10 @@ export async function streamSSEGet<T = unknown>(
   try {
     const { token, sessionExpired } = await ensureFreshToken();
     if (sessionExpired) {
-      onError(new Error(SESSION_EXPIRED_MESSAGE));
+      onError(sessionExpiredError());
       return;
     }
+    const current = captureSession();
 
     const requestInit: RequestInit = {
       method: 'GET',
@@ -690,6 +747,9 @@ export async function streamSSEGet<T = unknown>(
       : await fetch(`${API_BASE_URL}${url}`, requestInit);
 
     if (!response.ok) {
+      const live = () => current() && !signal?.aborted;
+      throwIfRenewed(await renewForRefusedStream(response, token, live), live, renewedStreamError(response.status));
+      await watchSetupResponse(response);
       throw await streamHttpError(response);
     }
     responseStarted = true;

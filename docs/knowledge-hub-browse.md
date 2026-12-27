@@ -143,6 +143,10 @@ Each difference is where legacy breaks the definition above and the split browse
   (`test_provider_v3_arrow_matches_expansion.py`).
 - **A stub whose readable child lies past legacy's sample.** Legacy leaves the stub out. The split browse lists it, because opening it lists the
   child (`test_conformance_kh.py`, CAPSTUB).
+- **A stub that only the check opens.** A stub below a declared group that no walk from the App reaches, which the check admits as the start of a
+  browse (opening it lists a member of the group), is listed by the split browse and by ArangoDB. Legacy lists a stub only where the walk from
+  the App reaches it or the rule passes it on, so it leaves the stub out, and shows no arrow on the group unless the group has another listed child
+  (`test_conformance_kh.py::test_a_stub_filed_elsewhere_under_a_declared_group_is_listed_where_opening_it_lists_a_member`, DECLMEMBERSTUB).
 - **No time budget for a start held whole.** Legacy ends a page at the last child it had time to ask about and resumes there. The split
   browse lists the children of a start it holds whole in one page sequence, within the bound above. A wide start's pages are read in
   windows with legacy's budget (`_KH_UNDECIDED_BUDGET_S`): a page that spends it ends at the last child asked, says its total is a lower
@@ -154,7 +158,7 @@ Each difference is where legacy breaks the definition above and the split browse
    placeholder, sidebar and parity modules pass with the default, split, and with `KH_BROWSE_MODE=legacy`. The modules that pin
    legacy's statement text or its gaps set `KH_BROWSE_MODE=legacy` themselves.
 2. **The conformance layer** (`tests/permissions/test_conformance_kh.py`): golden worlds, review shapes and generated worlds against the oracle.
-   CI runs it with Neo4j on the default, split, and a second time on legacy (`permission-conformance.yml`, shards 8 and 9).
+   CI runs it with Neo4j on the default, split, and a second time on legacy (`permission-conformance.yml`, shards 8, 9 and 14).
 3. **Live data.** A read-only copy of the demo server's graph: 33,096 nodes, 66,685 relationships, its 163 indexes and constraints. All 11 active
    users were taken through `KnowledgeHubService.get_nodes`, 40 opens each, every page, as a listing and as a sidebar, in both modes. Over 440
    opens and 789 reads, no row, order, arrow, stub flag, total or count differed. From a cold start the worst open took 70.2 s on legacy and

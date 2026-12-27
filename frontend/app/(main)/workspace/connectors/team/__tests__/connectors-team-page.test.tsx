@@ -127,12 +127,13 @@ describe('Team connectors page: list', () => {
     expect(screen.getByText("People's own OAuth apps")).toBeTruthy();
   });
 
-  it('still lists the catalog when only the configured list fails', async () => {
-    api.getActiveConnectors.mockRejectedValue({ type: 'SERVER_ERROR', message: 'down' });
+  it('says it could not load, instead of offering setup again, when only the configured list fails', async () => {
+    api.getActiveConnectors.mockRejectedValueOnce({ type: 'SERVER_ERROR', message: 'down' });
     renderInTheme(<TeamConnectorsPage />);
 
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
     expect(await screen.findByTestId('connector-card-Jira')).toBeTruthy();
-    expect(toasts()).toEqual([]);
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   });
 
   it('reports a failure when neither list loads', async () => {
@@ -141,7 +142,23 @@ describe('Team connectors page: list', () => {
     renderInTheme(<TeamConnectorsPage />);
 
     await waitFor(() => expect(toasts().map((t) => t.title)).toContain('Failed to load connectors'));
-    expect(await screen.findByText('No connectors found')).toBeTruthy();
+    // Not "No connectors found": that is not known
+    expect(await screen.findByRole('button', { name: 'Try again' })).toBeTruthy();
+    expect(screen.queryByText('No connectors found')).toBeNull();
+  });
+
+  it("puts the server's reason and reference under the failure's title", async () => {
+    const refused = { type: 'AUTHORIZATION_ERROR', message: 'Connectors are turned off for your organization', statusCode: 403, requestId: 'req-t1' };
+    api.getRegistryConnectors.mockRejectedValue(refused);
+    api.getActiveConnectors.mockRejectedValue(refused);
+    renderInTheme(<TeamConnectorsPage />);
+
+    await waitFor(() =>
+      expect(toasts().map((t) => [t.title, t.description])).toContainEqual([
+        'Failed to load connectors',
+        'Connectors are turned off for your organization. Reference: req-t1',
+      ])
+    );
   });
 
   it('keeps the chosen tab in the address', async () => {
@@ -207,7 +224,7 @@ describe('Team connectors page: connectors whose data the whole organization can
     fireEvent.click(within(card).getByRole('button', { name: /Set up/ }));
 
     const dialog = await screen.findByRole('dialog', { name: warningName });
-    expect(within(dialog).getByText(/Community Edition, the S3 connector does not apply permissions/)).toBeTruthy();
+    expect(within(dialog).getByText(/The S3 connector does not apply permissions/)).toBeTruthy();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Set up personal connector' }));
     expect(nav.push).toHaveBeenCalledWith('/workspace/connectors/personal/?connectorType=S3');
     expect(useConnectorsStore.getState().isPanelOpen).toBe(false);
@@ -366,7 +383,7 @@ describe('Team connectors page: reads it can reuse', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Refresh all/ }));
 
-    await waitFor(() => expect(api.getActiveConnectors).toHaveBeenCalledWith('team'));
+    await waitFor(() => expect(api.getActiveConnectors).toHaveBeenCalledWith('team', 1, 100, undefined));
   });
 
   it('shares one list request between the page and its demo check', async () => {

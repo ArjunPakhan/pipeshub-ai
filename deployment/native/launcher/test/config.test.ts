@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import {
-  type Ctx, PY_SERVICES, SERVICES, defaultDataDir, layout, loadSecrets, pickPorts, postgresConf, redact, schemaEnv, serviceEnvs, socketDir, writeJson,
+  type Ctx, PY_SERVICES, SERVICES, defaultDataDir, layout, loadSecrets, outboundInput, pickPorts, postgresConf, redact, schemaEnv, serviceEnvs, socketDir, writeJson,
 } from "../src/config.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "psh-cfg-"));
@@ -140,11 +140,11 @@ describe("environments", () => {
       assert.equal(envs[svc].PG_RUNTIME_SERVICE, "kv");
     }
   });
-  test("no process sees another service's login, the administrator's, or (except placement) the migrate one", () => {
+  test("no process sees another service's login, the administrator's, or (except placement and upkeep) the migrate one", () => {
     const own: Record<string, string[]> = {
       node: [s.pg_node, s.pg_jobs, s.pg_kv], query: [s.pg_query, s.pg_jobs, s.pg_kv], connectors: [s.pg_connectors, s.pg_jobs, s.pg_kv],
       indexing: [s.pg_indexing, s.pg_jobs, s.pg_kv], embedding: [s.pg_kv, s.pg_jobs], docling: [s.pg_kv, s.pg_jobs],
-      placement: [s.pg_migrate, s.pg_jobs], fold: [s.pg_jobs],
+      placement: [s.pg_migrate, s.pg_jobs], fold: [s.pg_jobs], upkeep: [s.pg_migrate, s.pg_jobs],
     };
     const pg = Object.entries(s).filter(([k]) => k.startsWith("pg_")).map(([, v]) => v);
     for (const [name, env] of Object.entries(envs)) {
@@ -210,5 +210,17 @@ describe("postgres settings", () => {
     assert.match(postgresConf(long, {}, "darwin"), /^unix_socket_directories = ''$/m);
     // the settings file reads backslash escapes inside quotes
     assert.match(postgresConf(ctx("/tmp/a\\b"), {}, "linux"), /^unix_socket_directories = '"\/tmp\/a\\\\b\/run"'$/m);
+  });
+});
+
+describe("proxy settings", () => {
+  test("every certificate path is made absolute: the processes run in other folders", () => {
+    const names = ["PIPESHUB_CA_CERT_FILE", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+      "HTTPLIB2_CA_CERTS", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"];
+    const input = outboundInput(Object.fromEntries(names.map((k) => [k, "certs/a.pem"])), "/w")!;
+    assert.deepEqual(input, Object.fromEntries(names.map((k) => [k, "/w/certs/a.pem"])));
+  });
+  test("values of only spaces are unset, as the Python settings read them", () => {
+    assert.equal(outboundInput({ PIPESHUB_HTTP_PROXY: " ", PIPESHUB_HTTPS_PROXY: "\t", PIPESHUB_CA_CERT_FILE: "  " }, "/w"), undefined);
   });
 });

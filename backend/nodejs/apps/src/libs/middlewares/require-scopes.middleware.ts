@@ -2,7 +2,7 @@ import { Response, NextFunction } from 'express';
 import { ForbiddenError } from '../errors/http.errors';
 import { AuthenticatedUserRequest } from './types';
 import { OAuthScopeNames } from '../enums/oauth-scopes.enum';
-import { markScopeDenied } from './agent-call-recorder';
+import { markScopeDenied } from './agent-call-hooks';
 
 /**
  * Middleware factory that enforces OAuth scope validation on a per-route basis.
@@ -28,11 +28,12 @@ export function requireScopes(
   res: Response,
   next: NextFunction,
 ) => void) & { requiredScopes: readonly string[] } {
-  const check = (
+  // Named so the route inventory lists it as `requireScopes`.
+  const check = function requireScopes(
     req: AuthenticatedUserRequest,
     _res: Response,
     next: NextFunction,
-  ): void => {
+  ): void {
     try {
       const user = req.user;
 

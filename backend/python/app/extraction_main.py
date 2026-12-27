@@ -24,6 +24,7 @@ import app.utils.runtime_threads  # must precede all ML library imports
 from app.api.middlewares.body_limit import BodyLimitMiddleware
 from app.api.routes.extraction import (
     CLASSIFY_PATH,
+    ENTITIES_PATH,
     MAX_CLASSIFY_REQUEST_BYTES,
 )
 from app.api.routes.extraction import router as extraction_router
@@ -36,8 +37,11 @@ from app.services.llm_gateway.fleet_redis import bind_fleet_redis, bind_service_
 from app.services.llm_gateway.gateway import get_llm_gateway
 from app.services.llm_gateway.wire import hook_status as wire_hook_status
 from app.utils.env_utils import bind_host, bind_port, env_int
+from app.utils.gc_startup import freeze_startup_heap
 from app.utils.logger import install_log_redaction
 from app.utils.process_hardening import mark_process_non_dumpable
+from harness_core.logs import HarnessLog
+from harness_core.models.transports.prompt_cache import check_prompt_cache_settings
 
 logger = logging.getLogger("extraction_main")
 
@@ -52,6 +56,7 @@ signal.signal(signal.SIGINT, handle_sigterm)
 
 # Stop at load on a store setting this edition does not run.
 check_runtime_settings()
+check_prompt_cache_settings()
 
 container = ExtractionAppContainer.init("extraction_service")
 container_lock = asyncio.Lock()
@@ -83,6 +88,9 @@ class _NoOpGraphProvider:
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     mark_process_non_dumpable()
     install_log_redaction()
+    # What the imports built lives as long as the process: frozen out of the cyclic collector, so no generation-2 collection
+    # walks it again (up to 700 ms each on the imported app). Frozen before anything starts, so no work in flight is kept for good.
+    _ = freeze_startup_heap(HarnessLog(logging.getLogger(__name__)))
     app_container = await _get_initialized_container()
     app.container = app_container  # type: ignore[attr-defined]
 
@@ -91,6 +99,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from app.modules.indexing.replay_set import check_main_redis_eviction_policy
 
     await check_main_redis_eviction_policy(config_service, app_logger, "extraction")
+    from app.modules.pipeline.ai_mode import install_indexing_gate
+
+    # Classification and its taxonomy merge follow the org's AI mode.
+    install_indexing_gate(config_service)
 
     # DocumentExtraction is constructed with a no-op graph provider because
     # the extraction service API accepts pre-fetched departments directly.
@@ -107,11 +119,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # process and pod sees the same outage.
     fleet_registry = await bind_service_fleet(config_service, app_logger)
 
-    app_logger.info("✅ Extraction Service started")
+    app_logger.info("Extraction Service started")
 
     yield
 
-    app_logger.info("🔄 Extraction Service shutting down")
+    app_logger.info("Extraction Service shutting down")
     bind_fleet_redis(None)
     await fleet_registry.aclose()
     try:
@@ -129,7 +141,7 @@ app = FastAPI(
 )
 configure_app(app, "extraction")
 # Refuse before the block container is parsed into memory (see the cap in the route module).
-app.add_middleware(BodyLimitMiddleware, limits={CLASSIFY_PATH: MAX_CLASSIFY_REQUEST_BYTES})
+app.add_middleware(BodyLimitMiddleware, limits=dict.fromkeys((CLASSIFY_PATH, ENTITIES_PATH), MAX_CLASSIFY_REQUEST_BYTES))
 
 app.include_router(extraction_router)
 

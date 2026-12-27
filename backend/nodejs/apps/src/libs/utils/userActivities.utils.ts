@@ -17,6 +17,12 @@ export const userActivitiesType = {
   ACCOUNT_ENABLED: 'ACCOUNT ENABLED',
 } as const;
 
+/** What a person's "last active" time is the newest of: a sign-in, or the app carrying one on. */
+export const LAST_ACTIVE_ACTIVITIES: readonly string[] = [
+  userActivitiesType.LOGIN,
+  userActivitiesType.REFRESH_TOKEN,
+];
+
 export type UserActivityType =
   (typeof userActivitiesType)[keyof typeof userActivitiesType];
 
@@ -58,21 +64,23 @@ export const SESSION_INVALIDATING_ACTIVITIES = [
   userActivitiesType.ACCOUNT_DISABLED,
 ] as const;
 
-// A password change issues the caller's new tokens in its own second, so other
-// activities spare tokens issued up to a second before them. A deletion and a
-// restore issue none, so they end every token issued in their second or before:
-// the restore also ends any token minted while the deletion was still running.
-const SESSION_INVALIDATE_TOKEN_DELAY_MS = 1000;
+/** Whether a token names when its session began (`sst`). A token that does not is never trusted: it fails closed. */
+export const hasSessionStart = (sst: unknown): sst is number =>
+  typeof sst === 'number' && Number.isFinite(sst);
 
+/**
+ * Whether `activity` ended the session that began at `sessionStart` (milliseconds; the `sst` claim every session token
+ * carries, set at sign-in and copied unchanged through every refresh and derived token).
+ *
+ * A session has ended when any session-ending event for the account has a time at or after its start. There is no
+ * allowance for any type of event: a person who changes their own password signs in afresh, and so gets a session
+ * that starts after the change, and no other event issues the account a token. A session with no recorded start
+ * (a token from before the claim existed) has ended.
+ */
 export function activityEndsSession(
   activity: { activityType?: string; createdAt?: Date | null },
-  tokenIssuedAtSeconds: number | undefined,
+  sessionStart: number | undefined,
 ): boolean {
-  const issuedAt = tokenIssuedAtSeconds ? tokenIssuedAtSeconds * 1000 : 0;
-  const at = activity.createdAt?.getTime() || 0;
-  return activity.activityType === userActivitiesType.ACCOUNT_DELETED ||
-    activity.activityType === userActivitiesType.ACCOUNT_RESTORED ||
-    activity.activityType === userActivitiesType.ACCOUNT_DISABLED
-    ? at >= issuedAt
-    : at > issuedAt + SESSION_INVALIDATE_TOKEN_DELAY_MS;
+  if (!hasSessionStart(sessionStart)) return true;
+  return (activity.createdAt?.getTime() || 0) >= sessionStart;
 }

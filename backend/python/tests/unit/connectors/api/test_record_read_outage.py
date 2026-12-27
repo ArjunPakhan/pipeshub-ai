@@ -48,11 +48,14 @@ def _neo4j(*, failing: set[str], record_rows: list | None = None, app_exists: bo
     """The real provider; its client fails the reads named in ``failing`` ("record", "org", "app")."""
 
     async def execute_query(_query: str, parameters: dict[str, Any], **_k: object) -> list:
-        read = "record" if "record_id" in parameters else {ORG_ID: "org", CONNECTOR_ID: "app"}[parameters["key"]]
+        reads = {ORG_ID: "org", CONNECTOR_ID: "app", RECORD_ID: "document"}
+        read = "record" if "record_id" in parameters else reads[parameters["key"]]
         if read in failing:
             raise _Down("graph down")
         if read == "record":
             return record_rows or []
+        if read == "document":
+            return [{"n": {"id": RECORD_ID, "orgId": ORG_ID, "recordType": "FILE"}}]
         if read == "app":
             return [{"n": {"id": CONNECTOR_ID, "type": "DRIVE", "isActive": True}}] if app_exists else []
         return [{"n": {"id": ORG_ID, "accountType": "enterprise"}}]
@@ -248,11 +251,12 @@ async def _delete(graph: Neo4jProvider) -> object:
 
 
 # Route name -> (route, the status a refused check answers).
+# A refusal reads as a missing record (404), so it never says whether the record exists.
 ACL_ROUTES: dict[str, tuple[Route, int]] = {
-    "internal_content": (_internal_content, 403),
+    "internal_content": (_internal_content, 404),
     "signed_url": (_signed_url_as_user, 404),
     "download_file": (_download_as_user, 404),
-    "stream_record": (_stream, 403),
+    "stream_record": (_stream, 404),
     "record_details": (_record_details, 404),
     "delete_record": (_delete, 404),
 }

@@ -1,7 +1,7 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # PostgreSQL image for the opt-in `postgres` compose profile: pgvector, pg_trgm, pg_textsearch,
 # PgBouncer (the same image runs the `postgres` and `pgbouncer` services) and pgBackRest (the opt-in `pg-backup` service).
-#   docker build --build-arg PG_MAJOR=17 -t pipeshubai/postgres:17-1 deployment/docker-compose/postgres
+#   docker build --build-arg PG_MAJOR=17 -t pipeshubai/postgres:17-2 deployment/docker-compose/postgres
 # Both bases are multi-arch (linux/amd64, linux/arm64) and pinned by digest. To bump one, resolve the
 # new digest for the tag, update it here, and run tests/postgres_roles_test.sh and tests/postgres_persistence_test.sh on both majors.
 ARG PG_MAJOR=18
@@ -14,8 +14,8 @@ FROM base-${PG_MAJOR} AS build
 ARG PG_MAJOR
 ARG PG_TEXTSEARCH_VERSION=1.5.1
 ARG PG_TEXTSEARCH_SHA256=2e7fb76ed96176afc6d16cc5d095ced2cb233ff27fbeaa8c7bfffc82e02f7498
-ARG PGBOUNCER_VERSION=1.26.1
-ARG PGBOUNCER_SHA256=00886a2994b4844cd37110970df777772cfc42a74c400522c82fba509a3f42d9
+ARG PGBOUNCER_VERSION=1.26.2
+ARG PGBOUNCER_SHA256=bc3c7241160cda1648d34a89bea317b2a0be5db0a276b4232b4a880d603956d7
 # pgBackRest from the signed PGDG repository (live or archive, as above), installed in the final stage
 ARG PGBACKREST_VERSION=2.60.0
 # apt installs the current Debian/PGDG build tools; only the build stage uses them. The server headers are pinned to the
@@ -72,12 +72,12 @@ COPY --from=build /opt/pgbouncer/bin/pgbouncer /usr/local/bin/pgbouncer
 COPY pgbouncer.ini /etc/pgbouncer/pgbouncer.ini
 COPY initdb/ /docker-entrypoint-initdb.d/
 COPY pg-entrypoint.sh /usr/local/bin/pg-entrypoint.sh
-COPY pg-roles.sh scram-verifier.pl pg-backup.sh pgbackrest-archive-push.sh /usr/local/bin/
+COPY pg-roles.sh scram-verifier.pl pg-backup.sh pg-backup-metrics.pl pgbackrest-archive-push.sh /usr/local/bin/
 # /pgbouncer-auth carries the SCRAM verifier file from postgres (writer) to pgbouncer (reader); /pgbackrest-restore is where pg-restore.sh
 # mounts the volume it restores into (a new named volume takes this owner and mode; pg-restore.sh also hands it to postgres as root, for a
 # volume that does not). /var/lib/pgbackrest (the package's, postgres 0750) is the local repository; pg-entrypoint.sh does the same for it.
 RUN chmod 0755 /usr/local/bin/pg-entrypoint.sh /usr/local/bin/pg-roles.sh /usr/local/bin/scram-verifier.pl /usr/local/bin/pg-backup.sh \
-      /usr/local/bin/pgbackrest-archive-push.sh /docker-entrypoint-initdb.d/*.sh \
+      /usr/local/bin/pg-backup-metrics.pl /usr/local/bin/pgbackrest-archive-push.sh /docker-entrypoint-initdb.d/*.sh \
  && install -d -o postgres -g postgres -m 0700 /pgbouncer-auth /pgbackrest-restore \
  && pgbouncer --version >/dev/null && pgbackrest version
 ENTRYPOINT ["pg-entrypoint.sh"]

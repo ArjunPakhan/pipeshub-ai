@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from itertools import count, takewhile
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from app.agent_loop_lib.agent.tool_loop import RESULT_PREVIEW_CHARS
@@ -49,18 +50,20 @@ from app.utils.citations import (
 )
 from app.web.own_files import hide_storage_signatures
 
-# Matches [text](url) where text is NOT purely digits (already-numbered
-# citations are left alone) and the target is a citation reference:
+# Matches [text](url) where text is NOT one or two digits (already-numbered
+# citations are left alone; a longer number is a figure, "[527](ref1) tickets") and the target is a citation reference:
 #   - tiny ref:   [source](ref5)  or  [source](https://ref5.xyz)  -> group "ref"
 #   - record URL: [source](https://host/record/{uuid}/preview#blockIndex=N)  -> group "record"
 # The tiny-ref path is the primary one (TINY_URL_THRESHOLD=0 aliases all URLs).
 # One pattern, so a link sees every earlier one already rewritten.
 _NON_NUMBERED_CITATION_LINK_RE = re.compile(
-    r'\[(?!\d+\])([^\]]*)\]\(('
+    r'\[(?!\d{1,2}\])([^\]]*)\]\(('
     r'(?:https?://)?ref(?P<ref>\d+)(?:\.xyz/?)?[^)]*'
     r'|[^)]*\/record\/(?P<record>[a-f0-9-]+)[^)]*'
     r')\)'
 )
+
+_NUMBERED_LINK_RE = re.compile(r'\[(\d+)\]\(')
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -96,6 +99,14 @@ def _head_outside_url(text: str, size: int) -> str:
     if url is not None and size < len(text) and text[size] not in _URL_END_CHARS:
         return head[: url.start()]
     return head
+
+
+def _is_hidden_tool(name: object) -> bool:
+    """Tools whose arguments and results are kept elsewhere, not in the transcript."""
+    from app.modules.agents.chat_extension import get_chat_extension
+
+    suffixes = get_chat_extension().transcript_hidden_tool_suffixes()
+    return bool(suffixes) and isinstance(name, str) and name.endswith(suffixes)
 
 
 def serialize_tool_args(args: object) -> str:
@@ -151,7 +162,12 @@ def serialize_tool_args(args: object) -> str:
 
 
 class MessagePart(TypedDict, total=False):
-    type: Literal["text", "reasoning", "tool_call", "sub_agent", "mcp_sign_in", "context_compacted"]
+    type: Literal["text", "reasoning", "tool_call", "sub_agent", "mcp_sign_in", "context_compacted", "notice"]
+    # On a `notice` part: what the run went without (`item`, an MCP server's name), why, and where to fix it.
+    code: str
+    item: str
+    reason: str
+    instance: str
     # On the `mcp_sign_in` part (`mcp_sign_in.py`): the servers to sign in to again.
     servers: list[dict[str, Any]]
     # On the `context_compacted` part: the durable timeline's view of a reduction (QAFIX4), the chat's row.
@@ -172,10 +188,12 @@ class MessagePart(TypedDict, total=False):
     artifactId: str
     # A call waiting for a person's approval: what the approval card shows.
     approval: dict[str, Any]
-    # The call a person approved, run when they answered.
+    # A call a person approved on a card, or one that acts outside the chat and ran without a card.
     approved: bool
     # How a call that waited for approval was settled: allowed, declined or expired.
     approvalAnswer: Literal["allowed", "declined", "expired"]
+    # Why an allowed call didn't run, which the card says (`tool_approvals.Outcome.reason`).
+    approvalReason: Literal["access_lost"]
     runId: str
     roleName: str
     parts: list["MessagePart"]
@@ -257,8 +275,9 @@ class TranscriptCollector(EventEmitter):
         # `_prenormalize_source_citations`, so a reply continued after the
         # output-token limit is rejoined from the model's own text.
         self._last_text: dict[str, tuple[MessagePart, str]] = {}
-        # run_id -> where the current model call's parts start in its container.
-        self._model_call_start: dict[str, int] = {}
+        # run_id -> the text part the run's latest model call starts at, kept after its message
+        # ends so a reply a hook overrules can still be dropped.
+        self._model_call_start: dict[str, MessagePart] = {}
         # The root run's id, so a final text part written after a retracted call names it as a streamed one does.
         self._root_run_id: str | None = None
         self._view_budget = ResultViewBudget()
@@ -321,17 +340,22 @@ class TranscriptCollector(EventEmitter):
         citation number so the frontend renders badges, not raw links.
 
         Already-numbered links ``[N](url)`` are left untouched (the negative
-        lookahead ``(?!\\d+\\])`` skips them).  The full normalization at the
+        lookahead ``(?!\\d{1,2}\\])`` skips them).  The full normalization at the
         end may reassign numbers for cross-part consistency — that's fine;
         the persisted data always uses the final numbering.
         """
         seen: dict[str, int] = {}
+        # Badges count from 1 without a gap, so badge 100 stands beside 1 to 99; a figure does not.
+        numbers = set(_NUMBERED_LINK_RE.findall(text))
+        badges = set(takewhile(numbers.__contains__, map(str, count(1))))
 
         def _badge(m: re.Match[str], written: str, num: int, url: str) -> str:
-            kept = kept_citation_link_text(m.group(1), written)
+            kept = kept_citation_link_text(m.group(1), written, (m.group('ref') or '',))
             return f"{kept} [{num}]({url})" if kept else f"[{num}]({url})"
 
         def _replacer(m: re.Match[str], written: str) -> str:
+            if m.group(1) in badges:
+                return m.group(0)
             key = f"ref{m.group('ref')}" if m.group('ref') is not None else m.group('record')
             if key not in seen:
                 seen[key] = len(seen) + 1
@@ -407,11 +431,12 @@ class TranscriptCollector(EventEmitter):
 
         if event.event_type == EventType.TOOL_CALL_START:
             tool_call_id = payload.get("tool_call_id") or f"call_{event.event_id[:12]}"
+            tool_name = payload.get("tool", "tool")
             part: MessagePart = {
                 "type": "tool_call",
                 "toolCallId": tool_call_id,
-                "toolName": payload.get("tool", "tool"),
-                "args": self._durable_args(payload.get("args", {}), tool_call_id),
+                "toolName": tool_name,
+                "args": "{}" if _is_hidden_tool(tool_name) else self._durable_args(payload.get("args", {}), tool_call_id),
                 "status": "running",
                 "runId": run_id,
             }
@@ -425,8 +450,16 @@ class TranscriptCollector(EventEmitter):
                 part["approved"] = True
             if payload.get("approval_answer") in ("allowed", "declined", "expired"):
                 part["approvalAnswer"] = payload["approval_answer"]
+            if payload.get("approval_reason") == "access_lost":
+                part["approvalReason"] = "access_lost"
             self._container_for(run_id).append(part)
             self._open_tool_calls[tool_call_id] = part
+            return
+
+        if event.event_type == EventType.TOOL_CALL_ALLOWED:
+            part = self._open_tool_calls.get(payload.get("tool_call_id") or "")
+            if part is not None:
+                part["approved"] = True
             return
 
         if event.event_type == EventType.TOOL_CALL_END:
@@ -444,6 +477,9 @@ class TranscriptCollector(EventEmitter):
                 if part["status"] == "awaiting_approval" and isinstance(payload.get("approval"), dict):
                     # Kept with the conversation, so the card is there after a reload too.
                     part["approval"] = payload["approval"]
+            elif _is_hidden_tool(part.get("toolName")):
+                part["status"] = "failed" if payload.get("is_error") else "completed"
+                part["resultPreview"] = ""
             else:
                 part["status"] = "failed" if payload.get("is_error") else "completed"
                 part["resultPreview"] = self._durable(
@@ -466,9 +502,8 @@ class TranscriptCollector(EventEmitter):
 
         if event.event_type == EventType.TEXT_MESSAGE_START:
             text_part: MessagePart = {"type": "text", "content": "", "runId": run_id}
-            container = self._container_for(run_id)
-            self._model_call_start[run_id] = len(container)
-            container.append(text_part)
+            self._container_for(run_id).append(text_part)
+            self._model_call_start[run_id] = text_part
             self._open_turn_parts[(run_id, "text")] = text_part
             return
 
@@ -480,12 +515,15 @@ class TranscriptCollector(EventEmitter):
 
         if event.event_type == EventType.TEXT_MESSAGE_END:
             part = self._open_turn_parts.pop((run_id, "text"), None)
-            start = self._model_call_start.pop(run_id, None)
             if payload.get("discarded"):
-                # The model call failed mid-stream; none of it is in the history.
+                # The model call failed mid-stream, or a hook overruled the reply it ended with:
+                # the user sees none of it. Its parts start at its text part, open or ended.
                 self._open_turn_parts.pop((run_id, "reasoning"), None)
-                if part is not None and start is not None:
-                    del self._container_for(run_id)[start:]
+                start = self._model_call_start.pop(run_id, None)
+                container = self._container_for(run_id)
+                index = next((i for i, existing in enumerate(container) if existing is start), None)
+                if index is not None:
+                    del container[index:]
                 return
             if part is not None:
                 raw = part.get("content", "")

@@ -15,8 +15,11 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { Theme } from '@radix-ui/themes';
 
 import en from '@/lib/i18n/locales/en-US.json';
+import { workspacePagesElsewhere } from '@/config';
+import { workspacePagesElsewhere as noPagesElsewhere } from '../workspace-pages-elsewhere';
 
 let pathname = '/workspace/general';
+vi.mock('@/app/(main)/components/getting-started/getting-started-card', () => ({ GettingStartedCard: () => null }));
 vi.mock('next/navigation', () => ({
   usePathname: () => pathname,
 }));
@@ -35,6 +38,12 @@ vi.mock('@/lib/store/user-store', () => ({
 
 /** Every flag that gates a sidebar entry, on or off together. */
 let flagsOn = true;
+// The plans card waits for the license status; these tests read it as Community Edition.
+vi.mock('@/app/(main)/workspace/license/use-current-plan', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/app/(main)/workspace/license/use-current-plan')>()),
+  useCurrentPlan: () => 'community',
+}));
+
 vi.mock('@/lib/store/feature-flags-store', () => ({
   useFeatureFlagsStore: (selector: () => unknown) => selector(),
   selectFeatureFlagsLoaded: () => true,
@@ -91,8 +100,9 @@ const ADMIN_WORKSPACE = [
   '/workspace/groups', '/workspace/tenants', '/workspace/enterprise/scim',
   '/workspace/ai-models', ...FLAGGED.ai, '/workspace/prompts', '/workspace/web-search',
   '/workspace/connectors/team', '/workspace/actions/team', '/workspace/mcp-servers/team', '/workspace/bots',
-  '/workspace/authentication', '/workspace/service-accounts', '/workspace/mcp-access', '/workspace/enterprise/audit-logs',
-  '/workspace/mail', '/workspace/services',
+  '/workspace/authentication', '/workspace/service-accounts', '/workspace/mcp-access',
+  '/workspace/enterprise/audit-logs', '/workspace/enterprise/agent-activity',
+  '/workspace/license', '/workspace/mail', '/workspace/storage', '/workspace/services',
   '/workspace/enterprise/usage',
   '/workspace/developer-settings/oauth2',
   '/workspace/enterprise',
@@ -118,9 +128,11 @@ const ALL_FLAGGED = Object.values(FLAGGED).flat();
 
 /**
  * Settings pages with no sidebar entry of their own, and how people reach them. A new page goes
- * in the sidebar, or here with its way in.
+ * in the sidebar, or here with its way in. An edition adds the pages it reaches from outside this
+ * sidebar through `workspacePagesElsewhere` (config.ts).
  */
-const NOT_IN_SIDEBAR: Record<string, string> = {
+const notInSidebar = (elsewhere: Readonly<Record<string, string>>): Record<string, string> => ({
+  ...elsewhere,
   '/workspace': 'redirects to General',
   '/workspace/actions': 'redirects to team or personal actions',
   '/workspace/connectors': 'redirects to team or personal connectors',
@@ -133,7 +145,12 @@ const NOT_IN_SIDEBAR: Record<string, string> = {
   '/workspace/orgs/users': 'an edition page slot (config-pages)',
   '/workspace/orgs/groups': 'an edition page slot (config-pages)',
   '/workspace/orgs/feature-flags': 'an edition page slot (config-pages)',
-};
+});
+const NOT_IN_SIDEBAR = notInSidebar(workspacePagesElsewhere);
+
+/** The pages that neither the sidebar links nor the list names. */
+const unreachableOf = (routes: string[], linked: ReadonlySet<string>, named: Readonly<Record<string, string>>): string[] =>
+  routes.filter((route) => !linked.has(route) && !(route in named));
 
 function workspacePageRoutes(): string[] {
   const root = path.resolve(__dirname, '../..');
@@ -190,8 +207,17 @@ describe('WorkspaceSidebar: no entry lost or misplaced', () => {
 
   it('gives every settings page a way in', () => {
     const linked = new Set([...entriesOn(WORKSPACE_PAGE), ...entriesOn(PERSONAL_PAGE)]);
-    const unreachable = workspacePageRoutes().filter((route) => !linked.has(route) && !(route in NOT_IN_SIDEBAR));
-    expect(unreachable).toEqual([]);
+    expect(unreachableOf(workspacePageRoutes(), linked, NOT_IN_SIDEBAR)).toEqual([]);
+  });
+
+  it('adds no pages reached from elsewhere by default', () => {
+    expect(noPagesElsewhere).toEqual({});
+  });
+
+  it('counts a page an edition reaches elsewhere as reachable, and still reports one with no way in', () => {
+    const named = notInSidebar({ '/workspace/reached-elsewhere': 'opened from its own layout' });
+    const routes = ['/workspace/general', '/workspace/reached-elsewhere', '/workspace/no-way-in'];
+    expect(unreachableOf(routes, new Set(['/workspace/general']), named)).toEqual(['/workspace/no-way-in']);
   });
 
   it('names only real pages that the sidebar does not link', () => {

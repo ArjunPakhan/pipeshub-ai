@@ -317,7 +317,13 @@ async def _mode_request(mode: str, question: str) -> tuple[str, dict[str, str | 
     )
     from tests.unit.agents.adapter.conftest import FakeChatModel
 
-    context = make_context(llm=FakeChatModel(), has_knowledge=True, timezone="Asia/Kolkata")
+    # Settings that read back empty, as an org that never changed them: a bare
+    # MagicMock cannot be awaited, so the flags took the unreadable-settings path.
+    config_service = MagicMock()
+    config_service.get_config = AsyncMock(return_value={})
+    context = make_context(
+        llm=FakeChatModel(), has_knowledge=True, timezone="Asia/Kolkata", config_service=config_service,
+    )
     context.tool_state["has_knowledge"] = True
     loop_mode = mode
     if mode == "internal_search":
@@ -416,8 +422,11 @@ class TestAnswerRulesKeepThePrefixStable:
         self, monkeypatch: pytest.MonkeyPatch, mode: str,
     ) -> None:
         # HIGH_ACCURACY_MODE also turns named-entity extraction on, which adds its tools.
+        from app.services.featureflag.platform_settings import KnowledgeGraphFlags
+
         monkeypatch.setattr(
-            "app.agents.agent_loop.factory.is_named_entity_extraction_enabled", AsyncMock(return_value=True),
+            "app.agents.agent_loop.knowledge_graph_policy.knowledge_graph_flags",
+            AsyncMock(return_value=KnowledgeGraphFlags(tools=True, people_and_companies=True, named_entities=True)),
         )
         _set_answer_rules(monkeypatch, on=False)
         unset = await _mode_request(mode, _QUESTIONS[0])
@@ -441,6 +450,42 @@ class TestAnswerRulesKeepThePrefixStable:
         assert ("Compose the answer so it stands on its own" in stable) is (mode == "internal_search")
         assert ("read in full the records your answer will rest on" in stable) is (mode == "internal_search")
         assert MULTI_STEP_ANSWER_RULES in (sections.get("finding_information") or "") or not has_retrieval
+
+    @pytest.mark.parametrize("on", [False, True])
+    @pytest.mark.parametrize("mode", _MODES)
+    async def test_disagreeing_sources_rule_is_in_every_mode(
+        self, monkeypatch: pytest.MonkeyPatch, mode: str, on: bool,
+    ) -> None:
+        """Every answer from retrieved sources says when they give different
+        values for the same item, whatever the answer-rule switches say."""
+        from app.agents.agent_loop.answer_rules import DISAGREEING_SOURCES_RULE
+
+        _set_answer_rules(monkeypatch, on=on)
+        stable, _sections, _tools = await _mode_request(mode, _QUESTIONS[0])
+
+        assert stable.count(DISAGREEING_SOURCES_RULE) == 1
+
+    @pytest.mark.parametrize("mode", _MODES)
+    async def test_disagreeing_sources_rule_moves_with_the_citation_rules(
+        self, monkeypatch: pytest.MonkeyPatch, mode: str,
+    ) -> None:
+        """With the final_answer tool on, the citation rules live in its
+        schema, so the disagreement rule must go with them. The deep
+        orchestrator is offered no final_answer tool, so its prompt keeps them."""
+        from app.agents.agent_loop.answer_rules import DISAGREEING_SOURCES_RULE
+
+        _set_answer_rules(monkeypatch, on=False)
+        monkeypatch.setenv("PIPESHUB_ENABLE_FINAL_ANSWER", "true")
+        stable, _sections, tools = await _mode_request(mode, _QUESTIONS[0])
+
+        final_answer = [t for t in tools if t["name"] == "final_answer"]
+        assert bool(final_answer) is (mode != "deep")
+        if final_answer:
+            assert DISAGREEING_SOURCES_RULE in json.dumps(final_answer[0], ensure_ascii=False)
+            assert DISAGREEING_SOURCES_RULE not in stable
+        else:
+            assert stable.count(DISAGREEING_SOURCES_RULE) == 1
+            assert "## Citation Rules" in stable
 
     async def test_enterprise_search_text_names_only_what_the_first_turn_can_call(
         self, monkeypatch: pytest.MonkeyPatch,

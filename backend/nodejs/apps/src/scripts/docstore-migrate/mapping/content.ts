@@ -74,6 +74,7 @@ const documents: CollectionMapping = {
     { col: 'is_deleted', path: 'isDeleted', type: 'bool', readAbsentAs: false },
     { col: 's3', path: 's3', type: 'json' },
     { col: 'azure_blob', path: 'azureBlob', type: 'json' },
+    { col: 'gcs', path: 'gcs', type: 'json' },
     { col: 'local', path: 'local', type: 'json' },
     { col: 'storage_vendor', path: 'storageVendor', type: 'text' },
     { col: 'idempotency_key', path: 'idempotencyKey', type: 'text' },
@@ -181,8 +182,10 @@ const projects: CollectionMapping = {
     { col: 'archived_by', path: 'archivedBy', type: 'oid' },
     { col: 'is_deleted', path: 'isDeleted', type: 'bool', readAbsentAs: false },
     { col: 'deleted_by', path: 'deletedBy', type: 'oid' },
+    { col: 'deleted_at', path: 'deletedAt', type: 'epoch_ms' },
     { col: 'last_activity_at', path: 'lastActivityAt', type: 'epoch_ms' },
     { col: 'metadata', path: 'metadata', type: 'json' },
+    { col: 'access_mark', path: 'accessMark', type: 'text' },
     ...CREATED,
   ],
   children: [
@@ -202,6 +205,12 @@ const projects: CollectionMapping = {
     },
   ],
   derived: [],
+  dropped: [
+    {
+      path: 'aclVersion',
+      reason: 'the PostgreSQL store keeps no access versions',
+    },
+  ],
 };
 
 const notifications: CollectionMapping = {
@@ -226,6 +235,7 @@ const notifications: CollectionMapping = {
     { col: 'is_deleted', path: 'isDeleted', type: 'bool', readAbsentAs: false },
     { col: 'deleted_by', path: 'deletedBy', type: 'oid' },
     { col: 'visible_at', path: 'visibleAt', type: 'date' },
+    { col: 'dedupe_key', path: 'dedupeKey', type: 'text' },
     ...CREATED,
   ],
   derived: [],
@@ -441,6 +451,7 @@ const oauthApps: CollectionMapping = {
     { col: 'knowledge_limit', path: 'knowledgeLimit', type: 'json' },
     { col: 'is_deleted', path: 'isDeleted', type: 'bool', readAbsentAs: false },
     { col: 'deleted_by', path: 'deletedBy', type: 'oid' },
+    { col: 'deleted_at', path: 'deletedAt', type: 'bigint' },
     ...CREATED,
   ],
   derived: [],
@@ -788,10 +799,34 @@ const oauthAgentRegistrations: CollectionMapping = {
   derived: ['org_id'],
 };
 
+const prompts: CollectionMapping = {
+  collection: 'prompts',
+  repository: 'prompt',
+  table: 'content.prompts',
+  idCol: 'id',
+  orgPath: 'orgId',
+  orgCol: 'org_id',
+  fields: [
+    ORG,
+    { col: 'created_by', path: 'createdBy', type: 'oid' },
+    { col: 'title', path: 'title', type: 'text' },
+    { col: 'content', path: 'content', type: 'text' },
+    {
+      col: 'visibility',
+      path: 'visibility',
+      type: 'text',
+      readAbsentAs: 'private',
+    },
+    ...CREATED,
+  ],
+  derived: [],
+};
+
 /** Parents before children: apps before their tokens and codes; Slack links after the chat sessions they continue and the users they name (copied earlier). */
 const LISTED: CollectionMapping[] = [
   documents,
   projects,
+  prompts,
   notifications,
   outbox,
   mailInfo,
@@ -825,12 +860,6 @@ export const CONTENT_MAPPINGS: CollectionMapping[] = LISTED.map((m) =>
 );
 
 export const CONTENT_IGNORED: IgnoredCollection[] = [
-  // shortcut: a store move starts the agent activity log afresh; map it (import access, change-log trigger) if it must survive a move
-  {
-    collection: 'agentCallEvents',
-    reason:
-      'agent activity log with a 30-day retention: a store move starts a new log on the target rather than copying the old one',
-  },
   {
     collection: 'crawlingManagerConfigs',
     reason:

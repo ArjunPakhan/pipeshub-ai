@@ -12,10 +12,12 @@ import ast
 import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from app.services.permissions import explain as ex
+from app.services.permissions.errors import ViewerScopesUnavailable
 from app.services.permissions.explain import ExplainNotFound, ExplainService
 
 from .graph import Namespace, compile_world
@@ -35,6 +37,7 @@ REASON_MAP: list[tuple[str, str]] = [
     ("R1:no-viewer", NOT_FOUND),
     ("R11:not-a-readable-node", NOT_FOUND),
     ("R11:other-org", NOT_FOUND),
+    ("R0:user-of-another-org", NOT_FOUND),   # only their own node counts for an org: explain does not find them
     ("R11:deleted", ex.DELETED_AT_SOURCE),
     ("R11:placeholder", ex.SYNCING),
     ("R4:app", ex.GRANTED),
@@ -120,11 +123,14 @@ async def test_the_verdict_equals_check_access_and_the_code_maps_from_the_oracle
                         len(compile_world(world, ns.prefix)["nodes"]):
                     continue  # the store cannot hold a node of this world (an unknown rule on Arango)
                 nodes = targets(world)
+                # Explain answers about people whose own orgId names the asking org; a membership edge alone, a foreign or a blank
+                # orgId is not found (ExplainService._in_org).
+                members = {p.id for p in world.principals if p.kind == "user" and p.org is None}
                 for viewer in world.users():
                     truth = oracle.explain(world, viewer, nodes)
                     admitted = await layer.admitted(world, viewer, nodes)
                     for node in nodes:
-                        want = expected_code(truth[node].reason, node)
+                        want = expected_code(truth[node].reason, node) if viewer in members else NOT_FOUND
                         try:
                             got = await _explain(service, ns, ns.id(viewer), ns.id(node), asker_key=ns.id(viewer))
                         except ExplainNotFound:
@@ -233,7 +239,6 @@ async def test_a_denial_under_a_pending_root_says_the_subtree_is_being_updated(g
         _, ns = await _load(layer)
         provider = layer._provider
         service = ExplainService(provider)  # type: ignore[arg-type]
-        view = provider.permission_hierarchy_view()  # type: ignore[attr-defined]
 
         roots = {ns.id("A"): frozenset({ns.id("hr")})}
 
@@ -246,7 +251,6 @@ async def test_a_denial_under_a_pending_root_says_the_subtree_is_being_updated(g
         other = await _explain(service, ns, ns.id("dana"), ns.id("openrec"), asker_key=ns.id("boss"))
         assert other.code == ex.GRANTED  # a pending root never turns an admit into a denial
         monkeypatch.undo()
-        assert view is not None
 
 
 @pytest.mark.integration
@@ -266,6 +270,56 @@ async def test_a_person_of_another_organisation_is_not_found_while_one_of_this_o
         with pytest.raises(ExplainNotFound):
             await _explain(service, ns, theirs.id("eve"), ns.id("openrec"), asker_key=ns.id("boss"))
         assert (await _explain(service, ns, ns.id("dana"), ns.id("openrec"), asker_key=ns.id("boss"))).admitted
+
+
+def _two_orgs_world() -> World:
+    """RULE-L23, asked under its own org A: `u1`'s own orgId names org B but its membership edge is to A; `u2`'s own orgId names A
+    but its only edge is to B; `m` belongs to A and `n` to B. rA1 is under a connector limited to u1, rA2 under one limited to u2 (its
+    creator), rAO under one open to A's members. A user counts for A only through their own node there."""
+    return next(s for s in load_all() if s.id == "RULE-L23").final_world()
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(3000)
+async def test_a_person_whose_only_node_is_in_another_org_gets_nothing_and_is_not_found_whatever_membership_edge_they_hold(
+        graph_layers: list[GraphCheckLayer]) -> None:
+    world = _two_orgs_world()
+    for layer in graph_layers:
+        ns = await layer._ns(world)
+        service = ExplainService(layer._provider)  # type: ignore[arg-type]
+        # u1 created A1, and AO admits A's members, but u1's only node is in B: a user counts for A only through their own node there
+        assert await layer.admitted(world, "u1", ["rA1", "rAO", "rA2"]) == set(), layer.name
+        for node in ("rA1", "rAO", "rA2"):
+            with pytest.raises(ExplainNotFound):
+                await _explain(service, ns, ns.id("u1"), ns.id(node), asker_key=ns.id("m"))
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(3000)
+async def test_a_person_whose_own_org_id_names_the_asking_org_is_explained_without_a_membership_edge(graph_layers: list[GraphCheckLayer]) -> None:
+    world = _two_orgs_world()
+    for layer in graph_layers:
+        ns = await layer._ns(world)
+        service = ExplainService(layer._provider)  # type: ignore[arg-type]
+        # u2's only edge is to B, but the creator limit lets it read rA2, and explain says so
+        assert await layer.admitted(world, "u2", ["rA1", "rA2", "rAO"]) == {"rA2"}, layer.name
+        got = await _explain(service, ns, ns.id("u2"), ns.id("rA2"), asker_key=ns.id("m"))
+        assert (got.admitted, got.code) == (True, ex.GRANTED), layer.name
+        assert (await _explain(service, ns, ns.id("u2"), ns.id("rA1"), asker_key=ns.id("m"))).admitted is False
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(3000)
+async def test_a_person_with_neither_a_membership_edge_nor_their_own_org_id_in_the_asking_org_is_not_found(graph_layers: list[GraphCheckLayer]) -> None:
+    world = _two_orgs_world()
+    for layer in graph_layers:
+        ns = await layer._ns(world)
+        service = ExplainService(layer._provider)  # type: ignore[arg-type]
+        assert await layer.admitted(world, "n", ["rA1", "rA2", "rAO"]) == set(), layer.name
+        for node in ("rA1", "rA2", "rAO"):
+            with pytest.raises(ExplainNotFound):
+                await _explain(service, ns, ns.id("n"), ns.id(node), asker_key=ns.id("m"))
+        assert (await _explain(service, ns, ns.id("m"), ns.id("rAO"), asker_key=ns.id("m"))).admitted  # a member of A is explained
 
 
 def _vault_world() -> World:
@@ -298,7 +352,8 @@ async def test_an_admin_who_cannot_read_a_record_learns_the_verdict_and_nothing_
         provider = layer._provider
         titles = []
         for key, collection in ((ns.id("vault"), "recordGroups"), (ns.id("salary-sheet"), "records")):
-            doc = await provider.get_document(key, collection)  # type: ignore[attr-defined]
+            with world_org(ns):
+                doc = await provider.get_document(key, collection)  # type: ignore[attr-defined]
             titles += [str(v) for k, v in doc.items() if k in ("groupName", "recordName", "name", "virtualRecordId", "externalRecordId")]
         assert {"vault", "salary-sheet"} <= set(titles)
         before = await layer.admitted(world, "admin", ["vault", "salary-sheet"])
@@ -323,3 +378,21 @@ async def test_an_admin_who_cannot_read_a_record_learns_the_verdict_and_nothing_
         wire = json.dumps(denied.as_dict())
         assert denied.admitted is False and "vault" not in wire and "salary-sheet" not in wire
         assert json.loads(wire)["container"] == {"name": None, "restricted": True}
+
+
+def test_postgres_explains_access_while_it_refuses_the_stamp_graph() -> None:
+    """`explain` reads apps and nodes only, which PostgreSQL has: it does not need the stamps that store refuses."""
+    from app.services.graph_db.postgres.permission_stamps import PostgresStampGraph
+    from app.services.graph_db.postgres.provider import PostgresGraphProvider
+
+    provider = object.__new__(PostgresGraphProvider)
+    assert isinstance(ExplainService(provider)._provider.explain_graph(), PostgresStampGraph)
+    with pytest.raises(NotImplementedError):
+        provider.permission_stamp_graph()
+
+
+async def test_a_failed_read_of_a_document_is_no_absent_node() -> None:
+    provider = MagicMock(get_document=AsyncMock(side_effect=ConnectionError("down")))
+    with pytest.raises(ViewerScopesUnavailable):
+        await ExplainService(provider)._document("r1", "records")
+    provider.get_document.assert_awaited_once_with("r1", "records", raise_on_error=True)

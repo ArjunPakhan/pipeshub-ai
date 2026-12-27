@@ -16,10 +16,11 @@ retried, down to ``MIN_SPLIT_ROWS`` rows, within a per-table budget of retry cal
 call whose rows fail still keeps its summary and headers (or asks for them on their own), so
 only a table whose summary and headers also fail falls back as a whole.
 
-Enrichment is best-effort. Any failure degrades rows or a table to ``generate_simple_row_text``
+Enrichment is best-effort. A failure degrades rows or a table to ``generate_simple_row_text``
 rather than failing the record, because the blocks themselves are already correct - only
 the natural-language text quality is lost. With no model set up at all, every table gets
-that plain text, so the record still indexes and is searchable.
+that plain text, so the record still indexes and is searchable. A provider that cannot serve
+now is not such a failure: ``RecordMustWait`` passes through and the record is retried.
 """
 
 import asyncio
@@ -35,7 +36,9 @@ from dataclasses import dataclass, field
 from logging import Logger
 from typing import Any, Optional
 
+from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
+from pydantic import ValidationError
 
 from app.core.org_context import spawn_in_request
 from app.exceptions.non_retryable import NonRetryableError
@@ -52,13 +55,15 @@ from app.modules.parsers.excel.prompt_template import (
 from app.services.model_identity.call_context import peek_call_context
 from app.services.paid_cache.access import cached_model_call, remember_cache
 from app.services.paid_cache.keys import KIND_TABLE_ROWS, KIND_TABLE_SUMMARY
+from app.services.paid_calls.accessors import indexing_table_model, tables_allowed
+from app.services.paid_calls.interface import TableCeilingReached, TablePurpose
+from app.services.paid_calls.table_sites import RecordMustWait, table_call
 
 # Imported as a module, not by name: ~30 tests patch
 # module-level `from ... import name` here would bind its own reference and silently
 # bypass those patches.
 from app.utils import indexing_helpers
 from app.utils import streaming as _streaming
-from app.utils.aimodels import INDEXING_SDK_RETRIES
 from app.utils.concurrency import (
     MAX_CONCURRENT_ROW_BATCHES,
     MAX_CONCURRENT_TABLES,
@@ -66,19 +71,22 @@ from app.utils.concurrency import (
     max_table_rows_for_llm,
     table_row_batch_size,
 )
+from app.utils.cooperative_yield import CooperativeYield
+from app.utils.error_class import error_text
 from app.utils.indexing_metrics import (
     note_degraded_rows,
     note_rows_over_budget,
     note_table_result,
     track_indexing_enrichment,
 )
-from app.utils.llm import LLMNotConfiguredError, get_llm_for_role
+from app.utils.llm import LLMNotConfiguredError
 from app.utils.streaming import invoke_with_structured_output_and_reflection
 from app.utils.table_row_memory import (
     StoredTable,
     best_stored_table,
     dict_row_digest,
     kept_texts,
+    paced_dict_row_digest,
     previous_row_texts,
     row_digest,
     with_row_digest,
@@ -126,6 +134,10 @@ class _ReplyRanAway(Exception):
     """A row batch's reply held a number too long to read: asked again, it would run away again."""
 
 
+#: A deliberate stop: raised unchanged through every table and batch, never turned into plain text.
+STOPS_THE_RECORD = (NonRetryableError, RecordMustWait)
+
+
 class _ModelCallFailed(Exception):
     """The model call itself failed (as opposed to building its prompt, which is a bug to surface)."""
 
@@ -165,6 +177,9 @@ class TableEnrichmentResult:
     #: The whole table fell back (its summary and headers could not be had). Only this counts
     #: against a record; rows that fell back do not, as before.
     failed: bool = False
+    #: Why a whole-table fallback happened when a model call raised; None when the model's
+    #: answer was the problem. The record is retried only for a call that failed.
+    error: BaseException | None = None
     #: Per data row, the digest its row block stores (``table_row_memory``), so the next update can keep its text; ``None`` for a
     #: row whose text is plain, which is described again then. Empty when no row was described.
     row_digests: list[Optional[str]] = field(default_factory=list)
@@ -382,7 +397,7 @@ class _Run:
         self.budget = budget
         self.config_service = config_service
         self.prompt_guard = prompt_guard
-        self.propagate = (NonRetryableError, *propagate)
+        self.propagate = (*STOPS_THE_RECORD, *propagate)
         self.rows_by_reason: Counter = Counter()
         self.record_id = _record_id()
 
@@ -406,29 +421,15 @@ async def _call_row_batch(
     keys = row_keys(rows_data)
     guard = run.prompt_guard(list(rows_data)) if run.prompt_guard else nullcontext(list(rows_data))
     with guard as prompt_rows:
-        messages = keyed_row_text_prompt.format_messages(
-            table_summary=run.summary,
-            row_count=len(rows_data),
-            keyed_rows_data=format_rows_with_keys(prompt_rows, keys),
-        )
+        variables = {
+            "table_summary": run.summary,
+            "row_count": len(rows_data),
+            "keyed_rows_data": format_rows_with_keys(prompt_rows, keys),
+            "keys": list(keys),
+        }
         try:
-            parsed = await cached_model_call(
-                KIND_TABLE_ROWS,
-                llm=run.llm,
-                template=keyed_row_text_prompt,
-                rendered=_rendered(messages),
-                params={"flow": _FLOW_ROWS},
-                call=lambda: invoke_with_structured_output_and_reflection(
-                    run.llm, messages, KeyedRowDescriptions, _REFLECTIONS, raise_call_errors=True,
-                    max_output_tokens=row_batch_output_cap(len(rows_data)), raise_truncated=True,
-                    raise_oversized_number=True,
-                ),
-                encode=lambda answer: answer.model_dump(),
-                decode=_strict_decode_keyed(KeyedRowDescriptions),
-                cacheable=lambda answer: _complete(align_by_key(answer.descriptions, keys)),
-                config_service=run.config_service,
-            )
-        except NonRetryableError:
+            parsed = await table_call(run.llm, TablePurpose.TABLE_ROWS, variables, config_service=run.config_service)
+        except STOPS_THE_RECORD:
             _publish_stop()
             raise
         except run.propagate:
@@ -446,7 +447,7 @@ async def _call_row_batch(
 
 
 class _Stop:
-    """Set once a job of one ``_gather_limited`` run raised a ``NonRetryableError``."""
+    """Set once a job of one ``_gather_limited`` run raised one of ``STOPS_THE_RECORD``."""
 
     __slots__ = ("stopped",)
 
@@ -477,7 +478,7 @@ async def gather_or_cancel(*coros: Any) -> list[Any]:  # noqa: ANN401
     try:
         return list(await asyncio.gather(*tasks))
     except BaseException as exc:
-        if isinstance(exc, NonRetryableError):
+        if isinstance(exc, STOPS_THE_RECORD):
             _publish_stop()
         for task in tasks:
             task.cancel()
@@ -489,8 +490,8 @@ async def _gather_limited(limit: int, jobs: Sequence[Callable[[], Any]]) -> list
     """Run *jobs* (functions that return a coroutine), at most *limit* at once, results in order.
 
     An exception that is an ordinary failure becomes that job's result, for the caller to turn
-    into a fallback. A ``NonRetryableError`` is a deliberate stop: the request can never succeed,
-    so it is raised unchanged after the jobs still running are cancelled and awaited. The stop
+    into a fallback. One of ``STOPS_THE_RECORD`` is a deliberate stop: the request can never succeed,
+    or not now, so it is raised unchanged after the jobs still running are cancelled and awaited. The stop
     holds for every enclosing run too (a row batch's stop ends the record's queued tables).
     """
     semaphore = asyncio.Semaphore(max(1, limit))
@@ -503,7 +504,7 @@ async def _gather_limited(limit: int, jobs: Sequence[Callable[[], Any]]) -> list
                 return None
             try:
                 return await job()
-            except NonRetryableError:
+            except STOPS_THE_RECORD:
                 _publish_stop()
                 raise
             except Exception as e:
@@ -611,7 +612,7 @@ async def describe_row_dicts(
     The same rules as ``enrich_table_grid``: a row the model leaves out gets plain ``column:
     value`` text alone, a short or unparsable batch is split and retried within *budget* (share
     one across a table's batches; the default allows one split or two), and degraded rows are
-    counted by reason. Exceptions in *propagate* (and ``NonRetryableError``) are raised.
+    counted by reason. Exceptions in *propagate* (and ``STOPS_THE_RECORD``) are raised.
     """
     run = _Run(
         llm, table_summary, logger, budget or RetryBudget(MIN_RETRY_CALLS),
@@ -649,14 +650,15 @@ def _header_context(known_headers: Optional[list[str]]) -> str:
 
 
 async def indexing_llm_or_none(config_service: Any, logger: Logger) -> Optional[BaseChatModel]:  # noqa: ANN401
-    """The indexing-role model, or None when no model is set up.
+    """The indexing-role model, or None when no model is set up or the org's AI mode turns table summaries off.
 
-    A model that is set up but cannot be built still raises, so the record retries.
+    A model that is set up but cannot be built still raises, so the record retries, and so does an AI mode that
+    cannot be read.
     """
+    if not await tables_allowed():
+        return None
     try:
-        llm, _ = await get_llm_for_role(
-            config_service, "indexing", reasoning_effort="low", sdk_retries=INDEXING_SDK_RETRIES,
-        )
+        llm = await indexing_table_model(config_service)
     except LLMNotConfiguredError:
         logger.info("No AI model is set up: tables are indexed with plain row text")
         return None
@@ -678,6 +680,40 @@ def _plain_enrichment(
     )
 
 
+def _flagged_header_rows(grid: Sequence[Sequence[Any]]) -> Optional[int]:
+    """How many rows at the top of a Docling grid are its column header, from the cells' ``column_header`` flags;
+    None when the grid carries no flags. The header is the first run of flagged rows, under at most one title row,
+    which joins it; 0 when nothing at the top is flagged (a key-value table)."""
+    if not any(isinstance(cell, dict) and "column_header" in cell for row in grid for cell in row):
+        return None
+    flags = [any(isinstance(cell, dict) and cell.get("column_header") for cell in row) for row in grid]
+    if True not in flags[:2]:
+        return 0
+    end = flags.index(True)
+    while end < len(flags) and flags[end]:
+        end += 1
+    return end
+
+
+def header_first_table_enrichment(grid: Sequence[Sequence[Any]]) -> TableEnrichmentResult:
+    """A table's row text with no model, its header read from Docling's ``column_header`` flags where the grid has
+    them, else from its first row (as the CSV, Excel and pdfplumber plain paths read it): every data row carries the
+    column names, and the header is not a row of its own. Several header rows name a column together ("2025 Q1"); a
+    table with no flagged header (key-value pairs) has none. For an org whose AI mode turns table summaries off,
+    where no model can say which row is the header."""
+    rows = normalize_grid(grid)
+    flagged = _flagged_header_rows(grid)
+    header_rows = 1 if flagged is None else flagged
+    if header_rows == 0 or len(rows) <= header_rows:
+        return simple_table_enrichment(grid)
+    width = max(len(row) for row in rows[:header_rows])
+    headers = [
+        " ".join(dict.fromkeys(row[i] for row in rows[:header_rows] if i < len(row) and row[i]))
+        for i in range(width)
+    ]
+    return _plain_enrichment(rows, header_rows, headers, degraded=False)
+
+
 def simple_table_enrichment(grid: Sequence[Sequence[Any]]) -> TableEnrichmentResult:
     """Build a table's row text without any LLM call (skip_table_enrichment=True)."""
     rows = normalize_grid(grid)
@@ -693,17 +729,28 @@ async def _first_call(
     known_headers: Optional[list[str]],
 ) -> Optional[TableEnrichment]:
     """Summary, headers and the first batch's descriptions in one call. Raises if the call fails."""
+    return await table_call(llm, TablePurpose.TABLE_FIRST, {
+        "row_count": len(send_batch),
+        "keyed_rows_data": format_rows_with_keys(list(send_batch), keys, numbered=True),
+        "keys": list(keys),
+        "known_headers": None if known_headers is None else list(known_headers),
+    })
+
+
+async def first_site(llm: Any, v: Mapping[str, Any], config_service: Any) -> Optional[TableEnrichment]:  # noqa: ANN401
+    """The site of ``table_first``: run in the pod with a real model, and in core for a remote record."""
+    keys = v["keys"]
     messages = table_enrichment_prompt.format_messages(
-        row_count=len(send_batch),
-        keyed_rows_data=format_rows_with_keys(list(send_batch), keys, numbered=True),
-        header_context=_header_context(known_headers),
+        row_count=v["row_count"],
+        keyed_rows_data=v["keyed_rows_data"],
+        header_context=_header_context(v.get("known_headers")),
     )
     return await cached_model_call(
         KIND_TABLE_SUMMARY,
         llm=llm,
         template=table_enrichment_prompt,
         rendered=_rendered(messages),
-        params={"flow": _FLOW_COMBINED, "count": len(send_batch)},
+        params={"flow": _FLOW_COMBINED, "count": v["row_count"]},
         call=lambda: invoke_with_structured_output_and_reflection(
             llm, messages, TableEnrichment, _REFLECTIONS, raise_call_errors=True,
             max_output_tokens=TABLE_CALL_MAX_OUTPUT_TOKENS, raise_oversized_number=True,
@@ -712,7 +759,12 @@ async def _first_call(
         decode=_strict_decode_keyed(TableEnrichment),
         # Rows the model left out must be asked for again, not replayed from the cache.
         cacheable=lambda enrichment: _complete(align_by_key(enrichment.descriptions, keys)),
+        config_service=config_service,
     )
+
+
+def first_codec() -> tuple[Callable[[Any], Any], Callable[[Any], Any]]:
+    return (lambda answer: answer.model_dump()), _strict_decode_keyed(TableEnrichment)
 
 
 async def _summary_and_headers_call(
@@ -720,17 +772,26 @@ async def _summary_and_headers_call(
 ) -> Optional[TableSummaryHeaders]:
     """Summary and headers alone, for a first call that did not give them. Raises if the call fails."""
     sample = list(send_batch[:SUMMARY_SAMPLE_ROWS])
+    return await table_call(llm, TablePurpose.TABLE_SUMMARY_HEADERS, {
+        "row_count": len(sample),
+        "numbered_rows_data": indexing_helpers.format_rows_with_index(sample),
+        "known_headers": None if known_headers is None else list(known_headers),
+    })
+
+
+async def summary_headers_site(llm: Any, v: Mapping[str, Any], config_service: Any) -> Optional[TableSummaryHeaders]:  # noqa: ANN401
+    """The site of ``table_summary_headers``."""
     messages = table_summary_headers_prompt.format_messages(
-        row_count=len(sample),
-        numbered_rows_data=indexing_helpers.format_rows_with_index(sample),
-        header_context=_header_context(known_headers),
+        row_count=v["row_count"],
+        numbered_rows_data=v["numbered_rows_data"],
+        header_context=_header_context(v.get("known_headers")),
     )
     return await cached_model_call(
         KIND_TABLE_SUMMARY,
         llm=llm,
         template=table_summary_headers_prompt,
         rendered=_rendered(messages),
-        params={"flow": _FLOW_SUMMARY, "count": len(sample)},
+        params={"flow": _FLOW_SUMMARY, "count": v["row_count"]},
         call=lambda: invoke_with_structured_output_and_reflection(
             llm, messages, TableSummaryHeaders, _REFLECTIONS, raise_call_errors=True,
             max_output_tokens=TABLE_CALL_MAX_OUTPUT_TOKENS, raise_oversized_number=True,
@@ -738,7 +799,40 @@ async def _summary_and_headers_call(
         encode=lambda answer: answer.model_dump(),
         decode=TableSummaryHeaders.model_validate,
         cacheable=lambda answer: bool((answer.summary or "").strip()),
+        config_service=config_service,
     )
+
+
+def summary_headers_codec() -> tuple[Callable[[Any], Any], Callable[[Any], Any]]:
+    return (lambda answer: answer.model_dump()), TableSummaryHeaders.model_validate
+
+
+async def rows_site(llm: Any, v: Mapping[str, Any], config_service: Any) -> Optional[KeyedRowDescriptions]:  # noqa: ANN401
+    """The site of ``table_rows`` (one keyed row batch)."""
+    keys = v["keys"]
+    messages = keyed_row_text_prompt.format_messages(
+        table_summary=v["table_summary"], row_count=v["row_count"], keyed_rows_data=v["keyed_rows_data"],
+    )
+    return await cached_model_call(
+        KIND_TABLE_ROWS,
+        llm=llm,
+        template=keyed_row_text_prompt,
+        rendered=_rendered(messages),
+        params={"flow": _FLOW_ROWS},
+        call=lambda: invoke_with_structured_output_and_reflection(
+            llm, messages, KeyedRowDescriptions, _REFLECTIONS, raise_call_errors=True,
+            max_output_tokens=row_batch_output_cap(v["row_count"]), raise_truncated=True,
+            raise_oversized_number=True,
+        ),
+        encode=lambda answer: answer.model_dump(),
+        decode=_strict_decode_keyed(KeyedRowDescriptions),
+        cacheable=lambda answer: _complete(align_by_key(answer.descriptions, keys)),
+        config_service=config_service,
+    )
+
+
+def rows_codec() -> tuple[Callable[[Any], Any], Callable[[Any], Any]]:
+    return (lambda answer: answer.model_dump()), _strict_decode_keyed(KeyedRowDescriptions)
 
 
 async def _stored_texts_for(rows: Sequence[Sequence[str]], known_header_row_count: Optional[int]) -> Optional[StoredTable]:
@@ -753,11 +847,13 @@ async def _stored_texts_for(rows: Sequence[Sequence[str]], known_header_row_coun
     )
 
 
-async def stored_row_texts(rows: Sequence[Mapping[str, Any]]) -> tuple[list[str], list[Optional[str]]]:
+async def stored_row_texts(
+    rows: Sequence[Mapping[str, Any]], pacer: CooperativeYield | None = None,
+) -> tuple[list[str], list[Optional[str]]]:
     """For a table given as one dict per row (CSV, Excel): each row's digest, and the text the stored version gave each row
     (``None`` for a row it did not have, and for every row when this delivery offered none). Only the rows without a text
-    need describing."""
-    digests = [dict_row_digest(row) for row in rows]
+    need describing. With ``pacer``, the event loop runs while they are hashed, inside a wide row too."""
+    digests = [dict_row_digest(row) if pacer is None else await paced_dict_row_digest(row, pacer) for row in rows]
     tables = await previous_row_texts()
     return digests, kept_texts(best_stored_table(tables, [digests]) if tables else None, digests)
 
@@ -817,13 +913,14 @@ async def enrich_table_grid(
     if llm is None:
         return _plain_enrichment(rows, header_rows, known_headers or [], degraded=False)
 
-    def whole_table_fallback(reason: str) -> TableEnrichmentResult:
+    def whole_table_fallback(reason: str, error: BaseException | None = None) -> TableEnrichmentResult:
         # The unknown-header path has no header row to trust here: summary and headers
         # are exactly what failed.
         note_table_result(succeeded=False, degraded=True, reason=reason)
         note_degraded_rows(reason, len(rows) - header_rows)
         failed = _plain_enrichment(rows, header_rows, known_headers or [], degraded=True)
         failed.failed = True
+        failed.error = error
         return failed
 
     stored = await _stored_texts_for(rows, known_header_row_count) if describe_rows else None
@@ -833,15 +930,15 @@ async def enrich_table_grid(
         # A table the stored version had asks only for its summary and headers: its rows are matched to the stored ones below.
         if stored is None:
             parsed = await _first_call(llm, first_batch, first_keys, known_headers)
-    except NonRetryableError:
+    except STOPS_THE_RECORD:
         raise
     except _streaming.OversizedNumberError:
         # The summary follow-up would ask for the same header decision that just ran away.
         logger.warning("Table enrichment reply ran away; the table falls back to plain text")
         return whole_table_fallback("parse")
     except Exception as e:
-        logger.warning(f"Table enrichment call failed: {e}")
-        return whole_table_fallback("error")
+        logger.warning(f"Table enrichment call failed: {error_text(e)}")
+        return whole_table_fallback("error", e)
 
     summary = ((parsed.summary if parsed else "") or "").strip()
     llm_headers = list(parsed.headers) if parsed and parsed.headers else []
@@ -850,16 +947,16 @@ async def enrich_table_grid(
     # headers). Whatever it gave is kept; the missing parts are asked for on their own.
     summary_lost: Optional[str] = None
     if not summary or not (known or llm_headers):
-        followup_error = False
+        followup_error: BaseException | None = None
         try:
             extra = await _summary_and_headers_call(llm, first_batch, known_headers)
-        except NonRetryableError:
+        except STOPS_THE_RECORD:
             raise
         except _streaming.OversizedNumberError:
             extra = None  # an unusable reply, already reported, not a failed call
         except Exception as e:
-            logger.warning(f"Table summary call failed: {e}")
-            extra, followup_error = None, True
+            logger.warning(f"Table summary call failed: {error_text(e)}")
+            extra, followup_error = None, e
         if extra is not None:
             if not summary:
                 summary = (extra.summary or "").strip()
@@ -869,9 +966,9 @@ async def enrich_table_grid(
         if not (known or llm_headers) or (not summary and parsed is None and stored is None):
             # Nothing of the first reply to keep (it did not parse), or no header decision on the
             # unknown path, where the header row cannot be told from data: the table falls back.
-            return whole_table_fallback("error" if followup_error else "parse")
+            return whole_table_fallback("error" if followup_error is not None else "parse", followup_error)
         if not summary:
-            summary_lost = "error" if followup_error else "parse"
+            summary_lost = "error" if followup_error is not None else "parse"
 
     if known:
         headers = known_headers or list(llm_headers)
@@ -1033,7 +1130,7 @@ async def enrich_tables(
     """Enrich several tables concurrently. Results are in input order.
 
     ``describe_rows`` defaults to the record's row budget over *grids*, in order. A table that
-    fails for an ordinary reason gets plain text; a ``NonRetryableError`` from any table is
+    fails for an ordinary reason gets plain text; one of ``STOPS_THE_RECORD`` from any table is
     raised unchanged and the other tables are cancelled.
     """
     if not grids:
@@ -1063,7 +1160,7 @@ async def enrich_tables(
             rows = normalize_grid(grid)
             enriched.append(
                 TableEnrichmentResult(
-                    descriptions=_simple_texts(rows, []), degraded=True, failed=True
+                    descriptions=_simple_texts(rows, []), degraded=True, failed=True, error=result
                 )
             )
             # enrich_table_grid already noted success/failure; gather exceptions did not.
@@ -1154,6 +1251,7 @@ async def _enhance_one_table(
     logger: Logger,
     *,
     describe_rows: bool = True,
+    causes: list[BaseException] | None = None,
 ) -> Optional[bool]:
     """Fill in one TABLE BlockGroup's summary/headers/row text in place.
 
@@ -1201,10 +1299,12 @@ async def _enhance_one_table(
             known_header_row_count=known_header_row_count,
             describe_rows=describe_rows,
         )
-    except NonRetryableError:
+    except STOPS_THE_RECORD:
         raise
     except Exception as e:
-        logger.warning(f"Table {table_group.index} enrichment failed: {e}")
+        logger.warning(f"Table {table_group.index} enrichment failed: {error_text(e)}")
+        if causes is not None:
+            causes.append(e)
         enrichment = None
 
     def _fallback_text(rb: Any) -> str:  # noqa: ANN401
@@ -1242,7 +1342,52 @@ async def _enhance_one_table(
             rb.data.setdefault("row_natural_language_text", _fallback_text(rb))
 
     # Row or summary fallbacks leave the table counted as enriched; only a table that fell back as a whole fails.
+    if enrichment.failed and enrichment.error is not None and causes is not None:
+        causes.append(enrichment.error)
     return not enrichment.failed
+
+
+_BAD_ANSWER_ERRORS: tuple[type[BaseException], ...] = (
+    ValidationError, OutputParserException, json.JSONDecodeError,
+)
+
+
+def _model_failed(causes: Sequence[BaseException]) -> BaseException | None:
+    """The first failure that was not a bad answer, or None when the model only answered badly.
+
+    An answer that does not parse gets the same answer on a retry. Anything else (the provider
+    down, a rejected key, an error of unknown kind) is kept, so the record is retried and its
+    reason names the model's problem (see ``to_user_reason``).
+    """
+    return next((c for c in causes if not _is_bad_answer(c) and not _is_table_ceiling(c)), None)
+
+
+def _is_table_ceiling(exc: BaseException) -> bool:
+    """The table was refused at the record's table ceiling: plain text by design, not the model's failure."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, TableCeilingReached):
+            return True
+        seen.add(id(current))
+        current = current.__cause__
+    return False
+
+
+def _is_bad_answer(exc: BaseException) -> bool:
+    """Only the error and what it was raised ``from``, every one of them a parse error.
+
+    ``__context__`` is not followed: a timeout or an outage on a reflection retry is raised
+    while the first answer's parse error is being handled, so that parse error is its context.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if not isinstance(current, _BAD_ANSWER_ERRORS):
+            return False
+        seen.add(id(current))
+        current = current.__cause__
+    return True
 
 
 async def enhance_tables_with_llm(
@@ -1263,7 +1408,8 @@ async def enhance_tables_with_llm(
     with no table content at all. With no model set up, every table gets plain text and
     nothing raises: there is no model to retry against. A ``NonRetryableError`` (the request
     can never succeed as sent) is not a failed table: it passes through unchanged, the other
-    tables are cancelled, and the record ends as non-retryable.
+    tables are cancelled, and the record ends as non-retryable. A ``RecordMustWait``
+    passes through the same way, and the record waits for the provider and is retried.
     """
     from app.models.blocks import GroupType
 
@@ -1282,12 +1428,13 @@ async def enhance_tables_with_llm(
         for table_group in table_groups
     ])
 
+    causes: list[BaseException] = []
     with track_indexing_enrichment(logger, label="block-tables"):
         results = await _gather_limited(
             max_concurrent_tables,
             [
                 lambda table_group=table_group, describe=describe: _enhance_one_table(
-                    table_group, block_containers, llm, logger, describe_rows=describe
+                    table_group, block_containers, llm, logger, describe_rows=describe, causes=causes
                 )
                 for table_group, describe in zip(table_groups, describe_flags)
             ],
@@ -1296,7 +1443,8 @@ async def enhance_tables_with_llm(
         stats = TableEnhancementStats()
         for table_group, result in zip(table_groups, results):
             if isinstance(result, BaseException):
-                logger.error(f"Error enhancing table {table_group.index}: {result}")
+                logger.warning(f"Error enhancing table {table_group.index}: {result}")
+                causes.append(result)
                 stats.attempted += 1
                 stats.failed += 1
             elif result is None:
@@ -1314,8 +1462,17 @@ async def enhance_tables_with_llm(
                 f"{stats.failed} fell back to plain text as a whole"
             )
             if stats.failed == stats.attempted and fail_on_all_errors:
-                raise RuntimeError(
-                    f"All {stats.attempted} tables failed LLM enhancement"
+                cause = _model_failed(causes)
+                if cause is not None:
+                    # Retried, and the record's reason names the model's problem (see to_user_reason).
+                    raise RuntimeError(
+                        f"All {stats.attempted} tables failed LLM enhancement"
+                    ) from cause
+                # The model answered with nothing usable: a retry gets the same answer, and every
+                # table already has its plain-text fallback, so the record is indexed with it.
+                logger.warning(
+                    "All %d tables fell back to plain text: the model's answers could not be used",
+                    stats.attempted,
                 )
 
     return stats
@@ -1357,6 +1514,26 @@ async def get_rows_text(
         else:
             texts.extend(a if _usable(a) else fallback[start + i] for i, a in enumerate(answer))
     return texts, table_rows
+
+
+async def tables_without_model(config: Optional[Mapping[str, Any]]) -> bool:
+    """Whether a parse builds its tables with no model call: the caller asked (``skip_table_enrichment``, which
+    indexing sends when the org's AI mode turns table summaries off), or the org bound to the work runs such a mode."""
+    if (config or {}).get("skip_table_enrichment"):
+        return True
+    return not await tables_allowed()
+
+
+def with_plain_table_summaries(container: Any) -> Any:  # noqa: ANN401 - a BlocksContainer
+    """``container`` with a summary written without the model on every table that has none."""
+    from app.models.blocks import GroupType
+
+    for group in container.block_groups:
+        if group.type != GroupType.TABLE or not isinstance(group.data, dict) or group.data.get("table_summary"):
+            continue
+        rows = group.table_metadata.num_of_rows if group.table_metadata is not None else 0
+        group.data["table_summary"] = fallback_table_summary(group.data.get("column_headers") or [], rows or 0)
+    return container
 
 
 def fallback_table_summary(headers: "Sequence[object]", row_count: int) -> str:

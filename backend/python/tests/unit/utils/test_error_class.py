@@ -9,8 +9,11 @@ import logging
 import sys
 from typing import TYPE_CHECKING
 
+import aiokafka.errors as aiokafka_errors
+import asyncpg.exceptions as asyncpg_exceptions
 import httpx
 import pytest
+import redis.exceptions as redis_exceptions
 
 from app.agent_loop_lib.core.exceptions import RunCancelled, TransportError
 from app.agents.mcp.errors import MCPHttpStatusError
@@ -96,6 +99,36 @@ class TestChain:
         assert EC.classify_error(_chained(HTTPException(500), KeyError("k"), explicit=False)) == "internal"
         assert EC.classify_error(_chained(HTTPException(500), _http_status_error(502))) == "upstream_5xx"
         assert EC.classify_error(HTTPException(404)) == "not_found"
+
+
+class TestErrorText:
+    def test_a_blank_message_gives_the_type(self) -> None:
+        assert EC.error_text(TimeoutError()) == "TimeoutError"
+
+    def test_type_and_message_without_the_cause(self) -> None:
+        assert EC.error_text(_chained(RuntimeError("sync failed"), ValueError("driver said x"))) == "RuntimeError: sync failed"
+
+    def test_secrets_and_urls_are_masked_and_the_text_capped(self) -> None:
+        text = EC.error_text(RuntimeError("GET https://h.example/x?key=abc failed " + "x" * 400))
+        assert "h.example" not in text and "key=abc" not in text
+        assert len(text) == 300
+
+    def test_an_error_stamped_hide_text_gives_its_type_only(self) -> None:
+        exc = ValueError("MATCH (n {email: 'a@b.c'})")
+        EC.mark_error(exc, hide_text=True)
+        assert EC.error_text(exc) == "ValueError"
+
+    def test_an_exception_whose_str_raises(self) -> None:
+        class Broken(Exception):
+            def __str__(self) -> str:
+                raise RuntimeError("no")
+
+        assert EC.error_text(Broken()) == "Broken"
+
+    def test_log_failure_names_a_blank_link_by_its_type(self, capture) -> None:
+        logger, records = capture
+        EC.log_failure(logger, "x.end", _chained(RuntimeError("sync failed"), TimeoutError()))
+        assert log_record_fields(records[0])["error_message"] == "RuntimeError: sync failed; caused by TimeoutError"
 
 
 class TestTypes:
@@ -585,6 +618,13 @@ class TestChainHas:
         assert EC.chain_has(outer, KeyError, ValueError) is True
         assert EC.chain_has(outer, KeyError) is False
 
+    def test_chain_or_members_have_reads_through_groups(self) -> None:
+        group = ExceptionGroup("g", [ConnectionError("a"), _chained(RuntimeError("member"), OSError("inner"))])
+        outer = _chained(RuntimeError("outer"), group)
+        assert EC.chain_has(outer, OSError) is False
+        assert EC.chain_or_members_have(outer, OSError) is True
+        assert EC.chain_or_members_have(outer, KeyError) is False
+
     def test_chain_link_is_the_first_match(self) -> None:
         inner = OSError("inner")
         middle = _chained(ValueError("middle"), inner)
@@ -723,6 +763,66 @@ class TestRetryLater:
         assert EC.retry_later(group) is False
 
 
+class TestStoreDrivers:
+    """The broker's and the stores' own driver errors (aiokafka, redis-py, asyncpg): none derives from the builtin
+    ``ConnectionError`` or ``TimeoutError``, so each is named."""
+
+    @pytest.mark.parametrize(("exc", "cls"), [
+        (aiokafka_errors.KafkaConnectionError("broker down"), "unavailable"),
+        (aiokafka_errors.NodeNotReadyError("node 1"), "unavailable"),
+        (aiokafka_errors.KafkaTimeoutError(), "timeout"),
+        (aiokafka_errors.RequestTimedOutError(), "timeout"),
+        (redis_exceptions.ConnectionError("refused"), "unavailable"),
+        (redis_exceptions.BusyLoadingError("loading"), "unavailable"),
+        (redis_exceptions.TimeoutError("timed out"), "timeout"),
+        (asyncpg_exceptions.PostgresConnectionError("lost"), "unavailable"),
+        (asyncpg_exceptions.ConnectionDoesNotExistError("closed"), "unavailable"),
+        (asyncpg_exceptions.ConnectionFailureError("failed"), "unavailable"),
+        (asyncpg_exceptions.TooManyConnectionsError("full"), "unavailable"),
+        # a PostgreSQL restart (57P01-57P03), as core/db/pool.lost_state counts it
+        (asyncpg_exceptions.AdminShutdownError("terminating connection"), "unavailable"),
+        (asyncpg_exceptions.CrashShutdownError("crash"), "unavailable"),
+        (asyncpg_exceptions.CannotConnectNowError("starting up"), "unavailable"),
+    ], ids=lambda v: type(v).__name__ if isinstance(v, BaseException) else v)
+    def test_an_outage_or_a_timeout_is_retry_later(self, exc: BaseException, cls: str) -> None:
+        assert EC.classify_error(exc) == cls
+        assert EC.retry_later(exc) is True
+        assert EC.retry_later(_chained(RuntimeError("publish failed"), exc)) is True
+
+    @pytest.mark.parametrize("exc", [
+        # redis-py derives a refused password from its ConnectionError: our configuration, not an outage
+        redis_exceptions.AuthenticationError("invalid password"),
+        redis_exceptions.AuthorizationError("NOPERM"),
+        redis_exceptions.NoPermissionError("NOPERM"),
+        redis_exceptions.ResponseError("WRONGTYPE"),
+        aiokafka_errors.KafkaError("x"),
+        aiokafka_errors.UnknownTopicOrPartitionError(),
+        asyncpg_exceptions.UniqueViolationError("duplicate"),
+        asyncpg_exceptions.PostgresError("x"),
+    ], ids=lambda v: type(v).__name__)
+    def test_a_refusal_or_an_answer_is_not(self, exc: BaseException) -> None:
+        assert EC.classify_error(exc) == "internal"
+        assert EC.retry_later(exc) is False
+
+    @pytest.mark.parametrize("refusal", [
+        redis_exceptions.AuthenticationError("WRONGPASS"), redis_exceptions.AuthorizationError("NOPERM"),
+        redis_exceptions.NoPermissionError("NOPERM"),  # an ACL refusal: a ResponseError, not a ConnectionError
+    ], ids=lambda v: type(v).__name__)
+    def test_a_redis_refusal_raised_while_reconnecting_is_still_not_an_outage(self, refusal: BaseException) -> None:
+        refusal.__context__ = redis_exceptions.ConnectionError("connection reset")
+        assert EC.classify_error(refusal) == "internal"
+        assert EC.retry_later(refusal) is False
+
+    def test_a_bug_raised_from_a_driver_outage_is_still_a_bug(self) -> None:
+        assert EC.retry_later(_chained(KeyError("k"), redis_exceptions.ConnectionError("down"))) is False
+
+    def test_an_unloaded_driver_is_not_imported(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for module in ("aiokafka.errors", "redis.exceptions", "asyncpg.exceptions"):
+            monkeypatch.delitem(sys.modules, module)
+        assert EC.classify_error(RuntimeError("x")) == "internal"
+        assert not {"aiokafka.errors", "redis.exceptions", "asyncpg.exceptions"} & set(sys.modules)
+
+
 class TestAttemptEach:
     @staticmethod
     def _failing(errors: dict[str, Exception], tried: list[str]):  # noqa: ANN205
@@ -759,3 +859,48 @@ class TestAttemptEach:
             with pytest.raises(ValueError) as caught:
                 await EC.attempt_each(["a", "b"], self._failing(errors, []), "keys")
             assert caught.value is bug
+
+
+
+class TestGrpcStatus:
+    """Qdrant's default transport is gRPC: a status is classed as the HTTP status it stands for, so a store's outage is
+    classed as it would be over HTTP."""
+
+    @pytest.mark.parametrize(
+        ("code", "cls"),
+        [
+            ("UNAVAILABLE", "unavailable"),
+            ("DEADLINE_EXCEEDED", "timeout"),
+            ("RESOURCE_EXHAUSTED", "rate_limited"),
+            ("NOT_FOUND", "not_found"),
+            ("PERMISSION_DENIED", "internal"),
+            ("UNAUTHENTICATED", "internal"),
+            ("INVALID_ARGUMENT", "bad_request"),
+            ("INTERNAL", "upstream_5xx"),
+            ("CANCELLED", "unavailable"),
+        ],
+    )
+    def test_a_status_is_classed_as_its_http_status(self, code: str, cls: str) -> None:
+        grpc = pytest.importorskip("grpc")
+        assert EC.classify_error(grpc.aio.AioRpcError(getattr(grpc.StatusCode, code), details="10.0.0.9")) == cls
+
+    def test_a_status_with_no_http_meaning_is_left_to_the_chain(self) -> None:
+        grpc = pytest.importorskip("grpc")
+        unknown = grpc.aio.AioRpcError(grpc.StatusCode.UNKNOWN, details="?")
+        assert EC.classify_error(unknown) == EC.classify_error(RuntimeError("?"))
+        try:
+            raise RuntimeError("wrapped") from grpc.aio.AioRpcError(grpc.StatusCode.UNAVAILABLE, details="down")
+        except RuntimeError as e:
+            assert EC.classify_error(e) == "unavailable"
+
+    def test_a_cancel_from_the_other_side_is_not_one_of_ours(self) -> None:
+        """grpc.aio raises our own cancellation as asyncio.CancelledError; a CANCELLED status is the store or a proxy
+        resetting the call, so a record lost to it is still a failure someone sees, not a quiet cancellation."""
+        grpc = pytest.importorskip("grpc")
+        reset = grpc.aio.AioRpcError(grpc.StatusCode.CANCELLED, details="Received RST_STREAM with error code 8")
+        assert EC.classify_error(reset) == "unavailable"
+        assert EC.classify_error(asyncio.CancelledError()) == "cancelled"
+
+    def test_an_outage_over_grpc_is_one_to_retry_later(self) -> None:
+        grpc = pytest.importorskip("grpc")
+        assert EC.retry_later(grpc.aio.AioRpcError(grpc.StatusCode.UNAVAILABLE, details="down")) is True

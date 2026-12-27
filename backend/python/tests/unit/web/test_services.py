@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import pytest
 from web_behaviour_fakes import FakeWeb, Page
 
+from app.web.budget import WebBudget
 from app.web.chain import ChainFailed, Cooldowns
 from app.web.container import (
     NoSearchProvider,
@@ -13,9 +14,9 @@ from app.web.container import (
     search_providers,
 )
 from app.web.deadline import Deadline
-from app.web.errors import AccessDenied, Blocked, UnknownProvider
+from app.web.errors import AccessDenied, Blocked, BudgetExhausted, UnknownProvider
 from app.web.gate import DefaultWebAccessGate
-from app.web.models import CallerContext, WebPage, WebResult
+from app.web.models import Attempt, CallerContext, LoadedImage, WebPage, WebResult
 from app.web.ports import AccessDecision, AccessRequest
 from app.web.services import WebFetchService, WebSearchService
 
@@ -26,10 +27,14 @@ CALLER = CallerContext(org_id="org-1", user_id="user-1", conversation_id="conv-1
 class RecordingGate:
     denied: set[str] = field(default_factory=set)  # targets to refuse
     seen: list[AccessRequest] = field(default_factory=list)
+    searched: list[tuple[AccessRequest, tuple[Attempt, ...]]] = field(default_factory=list)
 
     async def check(self, request: AccessRequest) -> AccessDecision:
         self.seen.append(request)
         return AccessDecision(request.target not in self.denied, "not on the list")
+
+    async def after_search(self, request: AccessRequest, attempts: tuple[Attempt, ...]) -> None:
+        self.searched.append((request, attempts))
 
 
 @dataclass
@@ -95,6 +100,21 @@ class TestSearch:
         assert outcome.served_by == "b"
         assert [a.error_type for a in outcome.attempts] == ["blocked", None]
 
+    async def test_the_gate_hears_of_each_search_that_ran_with_the_sources_tried(self) -> None:
+        gate = RecordingGate()
+        service = WebSearchService(
+            [FakeSearch("a", Blocked("bot"), "a")], gate, cooldowns=Cooldowns(), budget=WebBudget(searches=1, pages=0)
+        )
+        with pytest.raises(ChainFailed):
+            await service.search("q", CALLER)
+        with pytest.raises(BudgetExhausted):
+            await service.search("again", CALLER)
+        assert [(r.target, [a.source for a in attempts]) for r, attempts in gate.searched] == [("q", ["a"])]
+
+        ok = FakeSearch("b", [result("https://x.example/", "b")], "b")
+        await WebSearchService([ok], gate, cooldowns=Cooldowns()).search("found", CALLER)
+        assert [a.source for a in gate.searched[-1][1]] == ["b"]
+
 
 class TestFetch:
     async def test_checks_the_canonical_url_then_every_redirect(self) -> None:
@@ -151,7 +171,7 @@ class TestFetchImages:
             [f"{IMG}/a.png", f"{IMG}/page", f"{IMG}/missing.png", f"{IMG}/b.png"], CALLER,
         )
 
-        assert [u is not None and u.startswith("data:image/png;base64,") for u in uris] == [True, False, False, True]
+        assert [u is not None and u.data_uri.startswith("data:image/png;base64,") for u in uris] == [True, False, False, True]
 
     async def test_an_image_the_gate_refuses_is_never_requested(self, fake_web: FakeWeb) -> None:
         fake_web.add(f"{IMG}/a.png", Page(body=PNG, content_type="image/png"))
@@ -178,15 +198,15 @@ class TestFetchImages:
 
         in_flight = peak = 0
 
-        async def slow_read(url: str, deadline: object, *, allow_hop: object = None) -> str:
+        async def slow_read(url: str, deadline: object, *, allow_hop: object = None) -> LoadedImage:
             nonlocal in_flight, peak
             in_flight += 1
             peak = max(peak, in_flight)
             await asyncio.sleep(0.01)
             in_flight -= 1
-            return "data:image/png;base64,AA=="
+            return LoadedImage("data:image/png;base64,AA==")
 
-        monkeypatch.setattr(services, "fetch_image_data_uri", slow_read)
+        monkeypatch.setattr(services, "fetch_image", slow_read)
         uris = await self._service(RecordingGate()).fetch_images([f"{IMG}/{i}.png" for i in range(12)], CALLER)
 
         assert len(uris) == 12 and all(uris)

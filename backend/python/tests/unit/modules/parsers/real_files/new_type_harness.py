@@ -77,9 +77,11 @@ def processor(store: _Store, captured: list[BlocksContainer], docling_inputs: li
     p._create_transform_context = lambda record, *_a: record
     sink = MagicMock()
     def sink_apply(ctx: object) -> None:
-        # What the real sink does at the end of a successful index: blocks stored, record COMPLETED.
-        captured.append(ctx.block_containers)  # type: ignore[attr-defined]
-        store.record["indexingStatus"] = "COMPLETED"
+        # What the real sink does at the end of a successful index: blocks stored, record COMPLETED, or
+        # EMPTY when the parse found no block and no group (IndexingPipeline.apply).
+        container = ctx.block_containers  # type: ignore[attr-defined]
+        captured.append(container)
+        store.record["indexingStatus"] = "COMPLETED" if container.blocks or container.block_groups else "EMPTY"
 
     sink.apply = AsyncMock(side_effect=sink_apply)
     p._pipeline = lambda: sink
@@ -135,7 +137,7 @@ async def service(ext: str, content: bytes, mime: str | None = None) -> BlocksCo
     """The blocks the parsing service's parser for this type returns, built as the indexer builds them."""
     from docling_core.types.doc.document import DoclingDocument
 
-    from app.modules.parsers.email.msg_parser import MsgParser
+    from app.modules.parsers.email.msg_parser import EmlParser, MsgParser
     from app.modules.parsers.ooxml.ooxml_package_parser import OoxmlPackageParser
     from app.modules.parsers.text.plain_text_parser import PlainTextParser
     from app.services.parsing.providers.local_docling_parser import LocalDoclingParser
@@ -149,6 +151,7 @@ async def service(ext: str, content: bytes, mime: str | None = None) -> BlocksCo
         "potx": OoxmlPackageParser(local, "slides"),
         "pptx": local,  # a macro-enabled deck is read by the pptx parser as it is
         "msg": MsgParser(SelectolaxHtmlParser(allow_remote_fetch=False)),
+        "eml": EmlParser(SelectolaxHtmlParser(allow_remote_fetch=False)),
         "log": PlainTextParser(),
         "cfg": PlainTextParser(),
     }
@@ -168,6 +171,7 @@ async def handler_run(
     size: int | None = None, attempt_final: bool = False, real_worker: bool = False,
     too_large: bool = False, download_kwargs: dict[str, object] | None = None,
     captured: list[BlocksContainer] | None = None, signed_url_fails: bool = False,
+    stored_connector: str | None = None, payload_connector: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """The record after one delivery through the real record handler, and whether it was downloaded."""
     from tests.unit.services.messaging.test_record_handler import _make_handler
@@ -177,6 +181,8 @@ async def handler_run(
     record = _record(ext, mime, name)
     if size is not None:
         record["sizeInBytes"] = size
+    if stored_connector is not None:
+        record["connectorName"] = stored_connector
     store = _Store(record)
     captured = [] if captured is None else captured
     ep = EventProcessor(LOGGER, processor(store, captured, []), store.provider, MagicMock())
@@ -209,6 +215,8 @@ async def handler_run(
         "recordName": name, "extension": ext, "mimeType": mime, "version": 1,
         "signedUrl": "https://example.invalid/f", "is_final_failure": attempt_final,
     }
+    if payload_connector is not None:
+        payload["connectorName"] = payload_connector
     with patch.object(handler, "_download_from_signed_url", side_effect=download), \
          patch.object(ep, "_check_duplicate_by_md5", new_callable=AsyncMock,
                       return_value=DedupDecision(virtual_record_id=None, skip_indexing=False)), \

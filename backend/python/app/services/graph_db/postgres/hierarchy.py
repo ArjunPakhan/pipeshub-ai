@@ -17,32 +17,43 @@ from app.services.graph_db.common.name_match import name_query_key
 from app.services.graph_db.common.utils import (
     CANONICAL_PARENT_RELATION_TYPES,
     PATH_MAX_CANDIDATES,
+    counted_in_stats,
     deleted_record_taxonomy_refs,
     select_canonical_chain_names,
 )
+from app.services.graph_db.copy_fence import CopyFenceError
 from app.services.graph_db.postgres.base import (
-    _VALIDATOR,
     PgBase,
     _arango,
+    _check_type_edge,
     _doc,
     _edge,
     _edge_scope,
     _ekey,
     _j,
+    _target_columns,
 )
 from app.services.graph_db.postgres.kg import hierarchy as kg_hier
 from app.services.graph_db.postgres.kg.reader import seeks
+from app.services.graph_db.postgres.link_keys import _hard_delete_marks
 from app.services.graph_db.postgres.records import _TYPE_COLLS
 from app.services.graph_db.taxonomy import RECORD_ENRICHMENT_EDGE_COLLECTIONS
 from app.utils import error_class
 from app.utils.time_conversion import get_epoch_timestamp_in_ms
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from app.core.db import Tx
+    from app.services.graph_db.copy_fence import CopyFence
 
 _ORG_FIELD = "orgId"  # the org property of a graph document
 _EDGE_COLLS = sorted({*EDGE_COLLECTION_TO_RELATIONSHIP, CollectionNames.RECORD_LINKS.value, CollectionNames.INTER_CATEGORY_RELATIONS.value})
 _NODE_COLLS = ["records", "blocks", *_TYPE_COLLS]
+
+
+def _removed(record: dict) -> dict:
+    return {"record_id": record["id"], "name": record.get("recordName", "Unknown"), "counted": counted_in_stats(record)}
 
 
 async def _remove_records(tx: Tx, org: str, ids: list[str]) -> int:
@@ -53,6 +64,8 @@ async def _remove_records(tx: Tx, org: str, ids: list[str]) -> int:
     # commits, so the reads below (statements of their own, with fresh snapshots) see what it wrote instead of leaving it without an owner.
     await tx.execute("""/* pipeshub:graph.records_remove_lock_records */ SELECT 1 FROM graph.nodes WHERE org_id = $1 AND coll = 'records' AND id = ANY($2::text[])
         ORDER BY id FOR UPDATE""", org, ids)
+    # A token on each key the records live at, and their link state and key edges gone, in this unit.
+    await _hard_delete_marks(tx, org, ids)
     extra = [r["id"] for r in await tx.fetch("""/* pipeshub:graph.records_remove_blocks */ SELECT id FROM graph.nodes
         WHERE org_id = $1 AND coll = 'blocks' AND doc->>'recordId' = ANY($2::text[])""", org, ids)]
     linked = [r["to_id"] for r in await tx.fetch("""/* pipeshub:graph.records_remove_types */ SELECT e.to_id FROM graph.edges e
@@ -131,7 +144,8 @@ class HierarchyMixin(PgBase):
         return await self._q(lambda tx: tx.fetch(sql, *args), transaction)
 
     async def create_edges_if_absent(
-        self, edges: list[dict], collection: str, transaction: str | None = None, *, count_created: bool = False
+        self, edges: list[dict], collection: str, transaction: str | None = None, *, count_created: bool = False,
+        lock_grants: Sequence[tuple[str, str, str, str]] = (), lock_held: set[str] | None = None,      # ignored: see the interface
     ) -> None:
         """Create the edges that are not there (both ends must exist); an existing edge keeps its properties."""
         if count_created:  # this store does not report which edges a write created; the store's before/after comparison covers it
@@ -142,33 +156,62 @@ class HierarchyMixin(PgBase):
         rows: dict[tuple, dict] = {}
         for e in edges:
             fc, fi, tc, ti, props = _edge(e)
-            _VALIDATOR.validate_edge(collection, props)
+            _check_type_edge(collection, fc)
+            self._validator.validate_edge(collection, props)
             key = _ekey(collection, props)
             rows.setdefault((fc, fi, tc, ti, key), {"fc": fc, "fi": fi, "tc": tc, "ti": ti, "k": key, "doc": props})      # the first of a duplicate wins, as MERGE ... ON CREATE
-        await self._q(lambda tx: tx.execute("""/* pipeshub:graph.create_edges_if_absent */ INSERT INTO graph.edges (org_id, coll, from_coll, from_id, to_coll, to_id, ekey, doc)
+        # as batch_create_edges: the app locks of lock_grants are taken before the first row is written
+        await self._q(lambda tx: tx.execute("""/* pipeshub:graph.create_edges_if_absent */ WITH lt AS (SELECT t.coll, t.doc->>'connectorId' AS app FROM graph.nodes t WHERE t.org_id = $1 AND t.coll = ANY($4::text[]) AND t.id = ANY($5::text[])
+                     AND cardinality($5::text[]) > 0      -- the arrays an index takes, then the exact pairs
+                     AND EXISTS (SELECT 1 FROM unnest($4::text[], $5::text[]) AS q(c, i) WHERE q.c = t.coll AND q.i = t.id)),
+                  -- the locks of the grants' targets (common.grant_locks), in one order: the org's, exclusively, for a team or a node without a connector,
+                  -- then each app's, shared
+                  held AS (SELECT (SELECT count(pg_advisory_xact_lock(hashtextextended('grant_org:' || $1, 0)))
+                                     FROM (SELECT 1 FROM lt WHERE lt.coll = 'teams' OR lt.app IS NULL LIMIT 1) o)
+                                + (SELECT count(pg_advisory_xact_lock_shared(hashtextextended('grant_app:' || $1 || ':' || s.a, 0)))
+                                     FROM (SELECT DISTINCT lt.app AS a FROM lt WHERE lt.app IS NOT NULL AND lt.coll <> 'teams' ORDER BY 1) s) AS n)
+            INSERT INTO graph.edges (org_id, coll, from_coll, from_id, to_coll, to_id, ekey, doc)
             SELECT $1, $2, x.fc, x.fi, x.tc, x.ti, x.k, jsonb_strip_nulls(x.doc)
             FROM jsonb_to_recordset($3::jsonb) AS x(fc text, fi text, tc text, ti text, k text, doc jsonb)
-            WHERE EXISTS (SELECT 1 FROM graph.nodes f WHERE f.org_id = $1 AND f.coll = x.fc AND f.id = x.fi)
+            WHERE (SELECT n FROM held) >= 0
+              AND EXISTS (SELECT 1 FROM graph.nodes f WHERE f.org_id = $1 AND f.coll = x.fc AND f.id = x.fi)
               AND EXISTS (SELECT 1 FROM graph.nodes t WHERE t.org_id = $1 AND t.coll = x.tc AND t.id = x.ti)
-            ON CONFLICT (org_id, coll, from_coll, from_id, to_coll, to_id, ekey) DO NOTHING""", org, collection, _j(list(rows.values()))), transaction, write=True)
+            ON CONFLICT (org_id, coll, from_coll, from_id, to_coll, to_id, ekey) DO NOTHING""", org, collection, _j(list(rows.values())),
+                                            *_target_columns(lock_grants)), transaction, write=True)
 
-    async def copy_document_relationships(self, source_key: str, target_key: str, transaction: str | None = None) -> bool:
-        """Copy a record's taxonomy edges (departments, categories, languages, topics) to another record; an edge the target has stays."""
+    async def copy_document_relationships(
+        self, source_key: str, target_key: str, transaction: str | None = None, *, fence: CopyFence | None = None
+    ) -> bool:
+        """Copy a record's taxonomy edges (departments, categories, languages, topics) to another record; an edge the target has stays.
+
+        With ``fence`` both records are read ``FOR SHARE`` in the same transaction as the copy, so neither can move to another revision until the
+        edges are written; a record on another revision writes nothing and returns False."""
         org = current_org_id()
         try:
-            if not await self._q(lambda tx: tx.fetchval("/* pipeshub:graph.copy_document_relationships_target */ SELECT EXISTS (SELECT 1 FROM graph.nodes WHERE org_id = $1 AND coll = 'records' AND id = $2)", org, target_key), transaction):
-                return False        # as the Neo4j provider, which matches both ends: a missing target gets nothing
             colls = [c for c in RECORD_ENRICHMENT_EDGE_COLLECTIONS if c != CollectionNames.MENTIONS_ENTITY.value]
-            await self._q(lambda tx: tx.execute("""/* pipeshub:graph.copy_document_relationships */ INSERT INTO graph.edges (org_id, coll, from_coll, from_id, to_coll, to_id, ekey, doc)
-                SELECT s.org_id, s.coll, 'records', $3, s.to_coll, s.to_id, s.ekey,
-                       jsonb_strip_nulls(jsonb_build_object('createdAtTimestamp', coalesce(s.doc->'createdAtTimestamp', to_jsonb($4::bigint)),
-                                                            'extractedName', s.doc->'extractedName', 'extractedNames', s.doc->'extractedNames'))
-                FROM graph.edges s WHERE s.org_id = $1 AND s.coll = ANY($2::text[]) AND s.from_coll = 'records' AND s.from_id = $5
-                  AND EXISTS (SELECT 1 FROM graph.nodes d WHERE d.org_id = $1 AND d.coll = 'records' AND d.id = $3)
-                  AND NOT EXISTS (SELECT 1 FROM graph.edges t WHERE t.org_id = s.org_id AND t.coll = s.coll AND t.from_id = $3 AND t.to_id = s.to_id)
-                ON CONFLICT (org_id, coll, from_coll, from_id, to_coll, to_id, ekey) DO NOTHING""", org, colls, target_key, get_epoch_timestamp_in_ms(), source_key),
-                           transaction, write=True)
-            return True
+
+            async def go(tx: Tx) -> bool:
+                if fence is None:
+                    if not await tx.fetchval("/* pipeshub:graph.copy_document_relationships_target */ SELECT EXISTS (SELECT 1 FROM graph.nodes WHERE org_id = $1 AND coll = 'records' AND id = $2)", org, target_key):
+                        return False        # as the Neo4j provider, which matches both ends: a missing target gets nothing
+                else:
+                    held = {r["id"]: r["rev"] for r in await tx.fetch("""/* pipeshub:graph.copy_document_relationships_fence */ SELECT id, coalesce(doc->>'contentRev', '') AS rev
+                        FROM graph.nodes WHERE org_id = $1 AND coll = 'records' AND id = ANY($2::text[]) ORDER BY id FOR SHARE""", org, [source_key, target_key])}
+                    if held.get(source_key) != fence.source_rev or held.get(target_key) != fence.target_rev:
+                        raise CopyFenceError(f"record {target_key} or its source is no longer on the revision the copy was read against")
+                await tx.execute("""/* pipeshub:graph.copy_document_relationships */ INSERT INTO graph.edges (org_id, coll, from_coll, from_id, to_coll, to_id, ekey, doc)
+                    SELECT s.org_id, s.coll, 'records', $3, s.to_coll, s.to_id, s.ekey,
+                           jsonb_strip_nulls(jsonb_build_object('createdAtTimestamp', coalesce(s.doc->'createdAtTimestamp', to_jsonb($4::bigint)),
+                                                                'extractedName', s.doc->'extractedName', 'extractedNames', s.doc->'extractedNames'))
+                    FROM graph.edges s WHERE s.org_id = $1 AND s.coll = ANY($2::text[]) AND s.from_coll = 'records' AND s.from_id = $5
+                      AND EXISTS (SELECT 1 FROM graph.nodes d WHERE d.org_id = $1 AND d.coll = 'records' AND d.id = $3)
+                      AND NOT EXISTS (SELECT 1 FROM graph.edges t WHERE t.org_id = s.org_id AND t.coll = s.coll AND t.from_id = $3 AND t.to_id = s.to_id)
+                    ON CONFLICT (org_id, coll, from_coll, from_id, to_coll, to_id, ekey) DO NOTHING""", org, colls, target_key, get_epoch_timestamp_in_ms(), source_key)
+                return True
+
+            return bool(await self._q(go, transaction, write=True))
+        except CopyFenceError:
+            raise
         except Exception as e:
             error_class.log_failure(self.logger, "graph.provider.failed", e, include_error_text=False,
                                     op="copy_document_relationships")
@@ -184,14 +227,16 @@ class HierarchyMixin(PgBase):
                                                   org, colls, from_collection, from_id, to_collection, kind), transaction, write=True)
 
     async def delete_edges_by_relationship_types(self, from_id: str, from_collection: str, collection: str, relationship_types: list[str],
-                                                 transaction: str | None = None, *, raise_on_error: bool = False) -> int:
+                                                 transaction: str | None = None, *, raise_on_error: bool = False,
+                                                 keep_address_matched: bool = False) -> int:
         """``nodeRelations`` is the hierarchy and the links, ``recordLinks`` the links only (Neo4j's ``NODE_RELATION|RECORD_LINK`` and ``RECORD_LINK``)."""
         org = current_org_id()
         colls, kind = _edge_scope(collection)
         try:
             return await self._q(lambda tx: tx.fetchval("""/* pipeshub:graph.delete_edges_by_relationship_types */ WITH d AS (DELETE FROM graph.edges e WHERE e.org_id = $1
-                AND e.coll = ANY($2::text[]) AND e.from_coll = $3 AND e.from_id = $4 AND e.doc->>'relationshipType' = ANY($5::text[]) AND ($6::int = 0 OR ($6::int = 1 AND e.ekey = '') OR ($6::int = 2 AND (e.coll = 'recordLinks' OR e.ekey <> ''))) RETURNING 1)
-                SELECT count(*) FROM d""", org, colls, from_collection, from_id, relationship_types, kind), transaction, write=True)
+                AND e.coll = ANY($2::text[]) AND e.from_coll = $3 AND e.from_id = $4 AND e.doc->>'relationshipType' = ANY($5::text[]) AND ($6::int = 0 OR ($6::int = 1 AND e.ekey = '') OR ($6::int = 2 AND (e.coll = 'recordLinks' OR e.ekey <> '')))
+                AND (NOT $7::boolean OR NOT e.doc ? 'matchedBy') RETURNING 1)
+                SELECT count(*) FROM d""", org, colls, from_collection, from_id, relationship_types, kind, keep_address_matched), transaction, write=True)
         except Exception as e:
             if raise_on_error:
                 raise
@@ -513,7 +558,7 @@ class HierarchyMixin(PgBase):
                       AND NOT s.id = ANY($4::text[])""", org, connector_id, peids, keys, transaction=txn)
                 reparented = [{"record_id": r["record_id"], "record_group_id": r["gid"], "inherits": bool(r["inherits"]), "parent_external_id": r["peid"]}
                               for r in rows if r["gid"]]
-            refs = await deleted_record_taxonomy_refs(self, [r for r, _ in recs], self.logger)
+            refs = await deleted_record_taxonomy_refs(self, [r for r, _ in recs], self.logger, transaction=txn)
 
             async def go(tx: Tx) -> None:
                 if reparented:
@@ -525,7 +570,7 @@ class HierarchyMixin(PgBase):
                 await self.commit_transaction(txn)
             gone = {r.get("externalRecordId") for r, _ in recs}
             reparented = [{k: v for k, v in r.items() if k != "parent_external_id"} for r in reparented if r.get("parent_external_id") in gone]
-            return {"success": True, "deleted_records": [{"record_id": r["id"], "name": r.get("recordName", "Unknown")} for r, _ in recs],
+            return {"success": True, "deleted_records": [_removed(r) for r, _ in recs],
                     "failed_records": failed, "total_requested": len(record_ids), "successfully_deleted": len(roots), "failed_count": len(failed),
                     "eventData": await self._delete_events(recs, refs), "reparented": reparented}
         except BaseException as e:   # a cancel too: the unit must be rolled back and its connection given up
@@ -546,11 +591,11 @@ class HierarchyMixin(PgBase):
         try:
             roots, recs = await self._inventory([record_id], None, [], None, include_trashed=False, live_only=True, transaction=txn)
             keys = [r["id"] for r, _ in recs]
-            refs = await deleted_record_taxonomy_refs(self, [r for r, _ in recs], self.logger)
+            refs = await deleted_record_taxonomy_refs(self, [r for r, _ in recs], self.logger, transaction=txn)
             await self._q(lambda tx: _remove_records(tx, org, keys), txn, write=True)
             if transaction is None:
                 await self.commit_transaction(txn)
-            return {"success": True, "deleted_records": [{"record_id": r["id"], "name": r.get("recordName", "Unknown")} for r, _ in recs], "failed_records": [],
+            return {"success": True, "deleted_records": [_removed(r) for r, _ in recs], "failed_records": [],
                     "total_requested": 1, "successfully_deleted": len(roots), "failed_count": 0, "eventData": await self._delete_events(recs, refs)}
         except BaseException as e:   # a cancel too: the unit must be rolled back and its connection given up
             if transaction is None:
@@ -641,12 +686,15 @@ _COLL_OF_CODE = {1: "apps", 2: "recordGroups", 3: "records"}
 
 
 class HubMixin(PgBase):
-    async def get_knowledge_hub_filter_options(self, user_key: str, org_id: str, transaction: str | None = None) -> dict[str, list[dict[str, Any]]]:
+    async def get_knowledge_hub_filter_options(self, user_key: str, org_id: str, transaction: str | None = None, *,
+                                               raise_on_error: bool = False) -> dict[str, list[dict[str, Any]]]:
         """The connector apps the user passes the gate for (a collection is not one), by name. An unreadable gate lists none."""
         org = current_org_id()
         try:
             apps = await self.get_gated_apps(user_key, org_id, transaction=transaction) if org_id == org else []
         except Exception as e:
+            if raise_on_error:
+                raise
             error_class.log_failure(self.logger, "graph.provider.failed", e, include_error_text=False,
                                     op="get_knowledge_hub_filter_options")
             return {"apps": []}
@@ -785,7 +833,8 @@ class HubMixin(PgBase):
                                               updated_at: dict[str, int | None] | None = None, size: dict[str, int | None] | None = None,
                                               connector_ids: list[str] | None = None, direction: str = "next", include_ids: bool = False,
                                               transaction: str | None = None, names_only: bool = False,
-                                              exclude_app_ids: frozenset[str] = frozenset()) -> dict[str, Any]:
+                                              exclude_app_ids: frozenset[str] = frozenset(), author_ids: list[str] | None = None,
+                                              modifier_ids: list[str] | None = None) -> dict[str, Any]:
         """The root listing: the apps among ``user_app_ids`` (a hidden connector left out), filtered, sorted and paged by keyset, in the partitioned shape.
         A read that fails raises: an empty listing would read as "you may see nothing". The apps of one user are few, so the page is cut here, not in SQL."""
         org = current_org_id()
@@ -818,9 +867,9 @@ class HubMixin(PgBase):
                 mine = kb and a.get("createdBy") is not None and a["createdBy"] in (u.get("userId"), u.get("id"))
                 rows.append({"id": a["id"], "name": a.get("name"), "nodeType": "app", "parentId": None, "parentType": None, "parentName": None, "parentIsInternal": False,
                              "origin": "COLLECTION" if kb else "CONNECTOR", "connector": a.get("type"), "connectorId": a["id"], "recordType": None, "recordGroupType": None,
-                             "indexingStatus": None, "reason": None, "createdAt": _kh_date(a, "sourceCreatedAtTimestamp", "createdAtTimestamp"),
+                             "indexingStatus": None, "reason": None, "uploadedBy": None, "createdAt": _kh_date(a, "sourceCreatedAtTimestamp", "createdAtTimestamp"),
                              "updatedAt": _kh_date(a, "sourceLastModifiedTimestamp", "updatedAtTimestamp"), "sizeInBytes": None, "mimeType": None, "extension": None,
-                             "webUrl": f"/app/{a['id']}", "sharingStatus": "personal" if mine else "shared" if kb else a.get("scope") or "personal",
+                             "webUrl": f"/app/{a['id']}", "hideWeburl": None, "sharingStatus": "personal" if mine else "shared" if kb else a.get("scope") or "personal",
                              "isInternal": bool(a.get("isInternal")), "isPlaceholder": False,
                              "hasChildren": a["id"] in filled if kb else (a.get("type") is not None and not names_only), "userRole": None})
             return rows
@@ -831,6 +880,7 @@ class HubMixin(PgBase):
         wanted = [r for r in rows if not r["isPlaceholder"]
                   and (query is None or query in name_query_key(r["name"] or ""))
                   and (not node_types or r["nodeType"] in node_types) and not record_types and not indexing_status
+                  and not author_ids and not modifier_ids      # an app has no author or editor
                   and window(r, "createdAt", created_at) and window(r, "updatedAt", updated_at)
                   and not (size and (size.get("gte") is not None or size.get("lte") is not None))      # an app has no size: a size window rules it out
                   and (not origins or r["origin"] in origins) and (not connector_ids or r["id"] in connector_ids)]

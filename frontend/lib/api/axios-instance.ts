@@ -1,16 +1,21 @@
 import axios, { AxiosError, InternalAxiosRequestConfig, isAxiosError } from 'axios';
-import { useAuthStore, logoutAndRedirect } from '@/config';
+import { useAuthStore } from '@/config';
 import { ErrorType, extractApiErrorMessage, processError, ProcessedError } from './api-error';
 import { showErrorToast } from './error-toast';
 import {
   refreshOrSignOut,
   sessionOver,
+  accountChanged,
   isTokenExpired,
   isRefreshInProgress,
   REFRESH_TOKEN_ENDPOINT,
+  signOutExpired,
 } from './token-refresh';
+import { renewForAppSession } from './app-session-renewal';
 import { captureSession } from './session-cache';
 import { sessionUnavailableMessage } from './session-notice';
+import { missingSetupOf, watchSetupRequired } from './setup-required';
+import { i18n } from '@/lib/i18n';
 import { getApiBaseUrl } from '@/lib/utils/api-base-url';
 import { applyElectronOverrides } from '@/lib/electron';
 import { generateRequestId } from '@/lib/utils/request-id';
@@ -53,6 +58,19 @@ const sessionUnavailable = (error?: AxiosError): ProcessedError => ({
   originalError: error,
 });
 
+/**
+ * A quiet cancel (no toast): what a request made as one account gets instead of being sent as another,
+ * and one its caller stopped while the session was renewed.
+ */
+const cancelledQuietly = (): Promise<never> => {
+  const cancelled: ProcessedError = { type: ErrorType.REQUEST_CANCELLED, message: i18n.t('apiError.cancelled') };
+  return Promise.reject(cancelled);
+};
+
+/** Axios looks at the signal only when it sends: a request that is not sent again has to be asked here. */
+const stoppedByCaller = (config: Pick<InternalAxiosRequestConfig, 'signal'> | undefined): boolean =>
+  config?.signal?.aborted === true;
+
 /** Safe methods (RFC 9110 9.2.1): sending one again cannot repeat a change. */
 const REPLAYABLE_METHODS = new Set(['get', 'head', 'options']);
 
@@ -63,8 +81,38 @@ const REPLAYABLE_METHODS = new Set(['get', 'head', 'options']);
 const refusedWithSession = (error: AxiosError): ProcessedError => ({
   ...processError(error),
   type: ErrorType.AUTHORIZATION_ERROR,
-  message: extractApiErrorMessage(error.response?.data) ?? 'You do not have permission to perform this action.',
+  message: extractApiErrorMessage(error.response?.data) ?? i18n.t('apiError.forbidden'),
 });
+
+const isArrayBuffer = (value: unknown): value is ArrayBuffer =>
+  Object.prototype.toString.call(value) === '[object ArrayBuffer]';
+
+/**
+ * An error body asked for as `blob`, `arraybuffer` or `text` (downloads,
+ * previews) still carries the server's JSON reason: parsed here so the
+ * message reads the same as on any other call. A body that is not JSON (an
+ * HTML error page, a file) is left as it came.
+ */
+export async function decodeErrorBody(data: unknown): Promise<unknown> {
+  let text: string;
+  try {
+    if (data instanceof Blob) text = await data.text();
+    else if (isArrayBuffer(data) || ArrayBuffer.isView(data)) text = new TextDecoder().decode(data);
+    else if (typeof data === 'string') text = data;
+    else return data;
+  } catch (readError) {
+    console.warn('Failed to read error response body:', readError);
+    return data;
+  }
+  if (!/^\s*[{[]/.test(text)) return data;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? parsed : data;
+  } catch (parseError) {
+    console.warn('Failed to parse error response as JSON:', parseError);
+    return data;
+  }
+}
 
 function rejectShown(
   processedError: ProcessedError,
@@ -72,7 +120,7 @@ function rejectShown(
 ): Promise<never> {
   const suppress = config?.suppressErrorToast;
   const suppressed = typeof suppress === 'function' ? suppress(processedError) : suppress;
-  if (!suppressed) {
+  if (!suppressed && missingSetupOf(processedError) === null) {
     showErrorToast(processedError);
   }
   return Promise.reject(processedError);
@@ -138,11 +186,18 @@ apiClient.interceptors.request.use(
     if (accessToken && isTokenExpired(accessToken)) {
       // A session that is over (signed out now, or earlier) drops the request: none of its
       // handlers may write into the reset stores.
-      const outcome = await refreshOrSignOut();
+      const outcome = await refreshOrSignOut(accessToken);
       if (sessionOver(outcome)) return dropped();
-      if (outcome === 'refreshed') accessToken = useAuthStore.getState().accessToken;
+      if (outcome === 'account-changed' || stoppedByCaller(config)) return cancelledQuietly();
+      if (outcome === 'refreshed') {
+        // Read and checked in one step: the store may have changed since refreshOrSignOut checked it.
+        const refreshed = useAuthStore.getState().accessToken;
+        if (accountChanged(accessToken, refreshed)) return cancelledQuietly();
+        accessToken = refreshed;
+      }
       // No answer: send with the token we have and let the server decide, unless it has run out.
-      else if (isTokenExpired(accessToken, 0)) return rejectShown(sessionUnavailable(), config);
+      // The "Reconnecting…" notice says it already, and one toast shows at a time: no error toast in its place.
+      else if (isTokenExpired(accessToken, 0)) return Promise.reject(sessionUnavailable());
     }
 
     if (accessToken) {
@@ -169,17 +224,12 @@ apiClient.interceptors.response.use(
     if (!isAxiosError(error)) {
       return Promise.reject(error);
     }
-    if (error.response?.data instanceof Blob) {
-      try {
-        const text = await error.response.data.text();
-        error.response.data = JSON.parse(text);
-      } catch (parseError) {
-        console.warn('Failed to parse Blob error response as JSON:', parseError);
-      }
+    if (error.response) {
+      error.response.data = await decodeErrorBody(error.response.data);
     }
 
     // Neither a toast nor a refresh for the last session: a stale 401 must not sign the next person out.
-    // Checked after the Blob decode, which can span a sign-out and the next sign-in.
+    // Checked after the body decode, which can span a sign-out and the next sign-in.
     if (sessionEnded(error.config)) return dropped();
 
     const originalRequest = error.config as InternalAxiosRequestConfig & {
@@ -190,7 +240,7 @@ apiClient.interceptors.response.use(
     if (error.response?.status === 401 && extractApiErrorMessage(error.response.data) === SESSION_EXPIRED_LOGOUT_MESSAGE) {
       localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
       sessionStorage.clear();
-      logoutAndRedirect();
+      signOutExpired();
       return dropped();
     }
 
@@ -199,18 +249,38 @@ apiClient.interceptors.response.use(
 
       // If a refresh is already running (timer or another 401), this just
       // awaits the existing promise; otherwise it kicks off a new one.
-      const outcome = await refreshOrSignOut();
-      if (outcome === 'unreachable') return rejectShown(sessionUnavailable(error), originalRequest);
+      const sentAuth = originalRequest.headers?.Authorization;
+      const sentWith = typeof sentAuth === 'string' && sentAuth.startsWith('Bearer ') ? sentAuth.substring(7) : null;
+      const outcome = await refreshOrSignOut(sentWith);
+      if (!sessionOver(outcome) && stoppedByCaller(originalRequest)) return cancelledQuietly();
+      if (outcome === 'unreachable') return Promise.reject(sessionUnavailable(error));
+      if (outcome === 'account-changed') return cancelledQuietly();
       if (outcome !== 'refreshed') return dropped();
       // A write is never sent twice: the server may have acted on it before it answered 401.
       if (!REPLAYABLE_METHODS.has(originalRequest.method ?? 'get')) {
         return rejectShown(refusedWithSession(error), originalRequest);
       }
       const newToken = useAuthStore.getState().accessToken;
+      // Read and checked in one step: the store may have changed since refreshOrSignOut checked it.
+      if (accountChanged(sentWith, newToken)) return cancelledQuietly();
       if (newToken) {
         originalRequest.headers.Authorization = `Bearer ${newToken}`;
       }
       return apiClient(originalRequest);
+    }
+
+    // Only a renewal is waited for: an ordinary failure goes on in the same step as the check above.
+    const renewing = renewForAppSession(error);
+    const renewal = renewing && (await renewing);
+    if (renewal?.step === 'drop') return dropped();
+    if (renewal?.step === 'cancel') return cancelledQuietly();
+    // The session can have ended, or the caller stopped the request, while that was waited for.
+    if (sessionEnded(error.config)) return dropped();
+    if (renewing && stoppedByCaller(originalRequest)) return cancelledQuietly();
+    if (renewal) {
+      if (renewal.step === 'unavailable') return Promise.reject(sessionUnavailable(error));
+      if (renewal.step === 'repeat') return apiClient(renewal.request);
+      return rejectShown({ ...processError(error), ...renewal.shown }, originalRequest);
     }
 
     // A 401 here came back with the token the refresh just issued, so it is not about the session.
@@ -218,6 +288,8 @@ apiClient.interceptors.response.use(
     return rejectShown(processed, originalRequest);
   },
 );
+
+watchSetupRequired(apiClient);
 
 // `isRefreshInProgress` is exported for callers that want to coordinate with
 // the shared lock without triggering a new refresh themselves.

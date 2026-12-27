@@ -1,14 +1,30 @@
-import { Router, Request, Response, NextFunction } from 'express';
+import {
+  Router,
+  Request,
+  RequestHandler,
+  Response,
+  NextFunction,
+} from 'express';
 import { z } from 'zod';
 import { Container } from 'inversify';
 import { ValidationMiddleware } from '../../../libs/middlewares/validation.middleware';
 import { AuthMiddleware } from '../../../libs/middlewares/auth.middleware';
-import { userExists } from '../middlewares/userExists';
+import { userExists, userExistsOrRemoved } from '../middlewares/userExists';
 import { userAdminCheck } from '../middlewares/userAdminCheck';
 import { userAdminOrSelfCheck } from '../middlewares/userAdminOrSelfCheck';
 // import { attachContainerMiddleware } from '../../auth/middlewares/attachContainer.middleware';
 import { accountTypeCheck } from '../middlewares/accountTypeCheck';
 import { Logger } from '../../../libs/services/logger.service';
+import type { RedisService } from '../../../libs/services/redis.service';
+import {
+  addressRateLimitPerMinute,
+  createEmailRateLimiter,
+  lazyRedisCounter,
+} from '../../../libs/middlewares/email-rate-limit.middleware';
+import {
+  createInviteMailLimiter,
+  type InviteMail,
+} from '../../../libs/middlewares/invite-mail-limit.middleware';
 import { smtpConfigCheck } from '../middlewares/smtpConfigCheck';
 import {
   AuthenticatedServiceRequest,
@@ -29,7 +45,7 @@ import {
   ADMIN_ACCESS_REQUIRED_MESSAGE,
   OWN_ADMIN_CHECK_ONLY_MESSAGE,
   findOrgAdminUserIds,
-  getActiveUserOrgRole,
+  getActiveUserOrgStanding,
   isUserOrgAdmin,
 } from '../services/user-admin.service';
 import { MailService } from '../services/mail.service';
@@ -52,6 +68,7 @@ import {
 } from '../../../libs/middlewares/require-session-auth.middleware';
 import { OAuthScopeNames } from '../../../libs/enums/oauth-scopes.enum';
 import { emailCheck } from '../../../libs/utils/zod-formats';
+import { addChatPanelRoutes } from './chat-panel.routes';
 
 const UserIdUrlParams = z.object({
   id: z.string().regex(/^[a-fA-F0-9]{24}$/, 'Invalid UserId'),
@@ -62,6 +79,10 @@ const UserIdValidationSchema = z.object({
   query: z.object({}),
   params: UserIdUrlParams,
   headers: z.object({}),
+});
+// `deleteData=true`: what only the person could reach is deleted at the purge instead of handed to an admin.
+const DeleteUserValidationSchema = UserIdValidationSchema.extend({
+  query: z.object({ deleteData: z.enum(['true', 'false']).optional() }),
 });
 const MultipleUserBody = z.object({
   userIds: z
@@ -99,32 +120,47 @@ const createUserBody = z.object({
   password: z.string().optional(),
 });
 
-const updateUserBody = z.object({
-  fullName: z.string().optional(),
-  email: z.string().check(emailCheck('Invalid email')).optional(),
-  mobile: z
+// As long as a service account's name may be.
+const PERSON_NAME_MAX = 100;
+const personName = (field: string): z.ZodString =>
+  z
     .string()
-    .optional()
-    .refine((val) => !val || /^\+?[0-9]{10,15}$/.test(val), {
-      message: 'Invalid mobile number',
-    }),
-  designation: z.string().optional(),
-  firstName: z.string().optional(),
-  lastName: z.string().optional(),
-  middleName: z.string().optional(),
-  address: z
-    .object({
-      addressLine1: z.string().optional(),
-      city: z.string().optional(),
-      state: z.string().optional(),
-      postCode: z.string().optional(),
-      country: z.string().optional(),
-    })
-    .optional(),
-  dataCollectionConsent: z.boolean().optional(),
-  hasLoggedIn: z.boolean().optional(),
-  role: z.enum(['admin', 'member']).optional(),
-}).strict(); // Use strict mode to reject unknown fields
+    .trim()
+    .max(
+      PERSON_NAME_MAX,
+      `${field} can have at most ${String(PERSON_NAME_MAX)} characters`,
+    );
+
+const updateUserBody = z
+  .object({
+    fullName: personName('fullName')
+      .min(1, 'fullName must have at least one character')
+      .optional(),
+    email: z.string().check(emailCheck('Invalid email')).optional(),
+    mobile: z
+      .string()
+      .optional()
+      .refine((val) => !val || /^\+?[0-9]{10,15}$/.test(val), {
+        message: 'Invalid mobile number',
+      }),
+    designation: z.string().optional(),
+    firstName: personName('firstName').optional(),
+    lastName: personName('lastName').optional(),
+    middleName: personName('middleName').optional(),
+    address: z
+      .object({
+        addressLine1: z.string().optional(),
+        city: z.string().optional(),
+        state: z.string().optional(),
+        postCode: z.string().optional(),
+        country: z.string().optional(),
+      })
+      .optional(),
+    dataCollectionConsent: z.boolean().optional(),
+    hasLoggedIn: z.boolean().optional(),
+    role: z.enum(['admin', 'member']).optional(),
+  })
+  .strict(); // Use strict mode to reject unknown fields
 
 const createUserValidationSchema = z.object({
   body: createUserBody,
@@ -136,9 +172,25 @@ const createUserValidationSchema = z.object({
 const bulkInviteBody = z.object({
   emails: z
     .array(z.string())
-    .min(1, 'emails are required'),
-  groupIds: z.array(z.string()).optional(),
+    .min(1, 'emails are required')
+    .max(1000, 'At most 1000 people can be invited at once'),
+  groupIds: z
+    .array(
+      z
+        .string()
+        .regex(/^[a-fA-F0-9]{24}$/, 'groupIds must contain valid group IDs'),
+    )
+    .optional(),
   role: z.enum(['admin', 'member']).optional(),
+});
+
+const bulkInviteCheckValidationSchema = z.object({
+  body: z.object({
+    emails: z.array(z.string().max(320)).max(1000),
+  }),
+  query: z.object({}),
+  params: z.object({}),
+  headers: z.object({}),
 });
 
 const bulkInviteValidationSchema = z.object({
@@ -149,15 +201,18 @@ const bulkInviteValidationSchema = z.object({
 });
 
 const updateFullNameBody = z.object({
-  fullName: z.string().min(1, 'fullName must have at least one character'),
+  fullName: personName('fullName').min(
+    1,
+    'fullName must have at least one character',
+  ),
 });
 
 const updateFirstNameBody = z.object({
-  firstName: z.string().min(1, 'firstName is required'),
+  firstName: personName('firstName').min(1, 'firstName is required'),
 });
 
 const updateLastNameBody = z.object({
-  lastName: z.string().min(1, 'lastName is required'),
+  lastName: personName('lastName').min(1, 'lastName is required'),
 });
 
 const updateEmailBody = z.object({
@@ -226,18 +281,24 @@ const getAllUsersQueryParams = z.object({
   page: z
     .string()
     .optional()
-    .refine((val) => val === undefined || /^\d+$/.test(val), {
+    .refine((val) => val === undefined || /^[1-9]\d*$/.test(val), {
       message: 'page must be a positive integer',
     }),
   limit: z
     .string()
     .optional()
-    .refine((val) => val === undefined || (/^\d+$/.test(val) && parseInt(val, 10) <= 100), {
-      message: 'limit must be a positive integer no greater than 100',
-    }),
+    .refine(
+      (val) =>
+        val === undefined ||
+        (/^[1-9]\d*$/.test(val) && parseInt(val, 10) <= 100),
+      {
+        message: 'limit must be a positive integer no greater than 100',
+      },
+    ),
   search: z.string().optional(),
   hasLoggedIn: z.enum(['true', 'false']).optional(),
   isBlocked: z.enum(['true', 'false']).optional(),
+  isDisabled: z.enum(['true', 'false']).optional(),
   // Date filters, as epoch milliseconds: `From` inclusive, `To` exclusive.
   joinedFrom: epochMsParam,
   joinedTo: epochMsParam,
@@ -257,7 +318,10 @@ const getAllUsersQueryParams = z.object({
           .split(',')
           .filter(Boolean)
           .every((id) => /^[a-fA-F0-9]{24}$/.test(id)),
-      { message: 'groupIds must be a comma-separated list of valid MongoDB ObjectIds' },
+      {
+        message:
+          'groupIds must be a comma-separated list of valid MongoDB ObjectIds',
+      },
     ),
 });
 
@@ -272,15 +336,20 @@ const listUsersGraphQueryParams = z.object({
   page: z
     .string()
     .optional()
-    .refine((val) => val === undefined || /^\d+$/.test(val), {
+    .refine((val) => val === undefined || /^[1-9]\d*$/.test(val), {
       message: 'page must be a positive integer',
     }),
   limit: z
     .string()
     .optional()
-    .refine((val) => val === undefined || (/^\d+$/.test(val) && parseInt(val, 10) <= 100), {
-      message: 'limit must be a positive integer no greater than 100',
-    }),
+    .refine(
+      (val) =>
+        val === undefined ||
+        (/^[1-9]\d*$/.test(val) && parseInt(val, 10) <= 100),
+      {
+        message: 'limit must be a positive integer no greater than 100',
+      },
+    ),
   search: z.string().optional(),
   // The same opt-in as `GET /users`, and the connector service applies the same
   // rule: honoured for an administrator, ignored for anyone else.
@@ -316,6 +385,38 @@ export function createUserRouter(container: Container) {
   // Todo: Apply Validation Middleware
   // Routes
 
+  // Both routes that change an address mail a link to it, so one address gets only so many. Counted apart from opening
+  // the link (`email-change`), which a flood of requests must not block. After `userExists`: `req.user` is the person
+  // being changed. Only a change by its owner sends mail, so nobody else's request uses up an address's allowance.
+  const emailChangeRateLimiter = createEmailRateLimiter(
+    lazyRedisCounter(() => container.get<RedisService>('RedisService')),
+    logger,
+    {
+      prefix: 'email-change-request',
+      maxPerMinute: addressRateLimitPerMinute(),
+      emailOf: (req) => {
+        const { user } = req as AuthenticatedUserRequest;
+        const email = (req.body as { email?: string } | undefined)?.email;
+        const isChange =
+          email?.toLowerCase().trim() !==
+          String(user?.email ?? '')
+            .toLowerCase()
+            .trim();
+        return user?.userId === req.params.id && isChange ? email : undefined;
+      },
+    },
+  );
+
+  // Invitations go out through the organization's mail server, from any member to any address.
+  const limitInvites = (
+    mailOf: (req: Request) => InviteMail | Promise<InviteMail>,
+  ): RequestHandler =>
+    createInviteMailLimiter(
+      lazyRedisCounter(() => container.get<RedisService>('RedisService')),
+      logger,
+      mailOf,
+    );
+
   router.get(
     '/',
     authMiddleware.authenticate,
@@ -346,7 +447,8 @@ export function createUserRouter(container: Container) {
     },
   );
 
-  // The caller's own live role. No OAuth scope: it discloses only the bearer's role.
+  // The caller's own live role, and whether it is a person or a service account. No OAuth
+  // scope: it discloses only the bearer's own.
   // Internal services use it to resolve OAuth/PAT roles and to learn that a session
   // has ended, a token was revoked or its user deleted (authenticate answers 401).
   router.get(
@@ -358,26 +460,32 @@ export function createUserRouter(container: Container) {
       next: NextFunction,
     ) => {
       try {
-        const role = await getActiveUserOrgRole(
+        const standing = await getActiveUserOrgStanding(
           String(req.user?.userId ?? ''),
           String(req.user?.orgId ?? ''),
         );
-        if (role === null) {
+        if (standing === null) {
           throw new UnauthorizedError('User not found, please login again');
         }
+        const { role, kind } = standing;
         // A personal access token's limit as stored now, which the Python
         // services enforce in place of the one it was signed with.
         const knowledgeLimit: unknown = req.user?.knowledgeLimit;
         res
           .status(200)
           .json(
-            knowledgeLimit === undefined ? { role } : { role, knowledgeLimit },
+            knowledgeLimit === undefined
+              ? { role, kind }
+              : { role, kind, knowledgeLimit },
           );
       } catch (error) {
         next(error);
       }
     },
   );
+
+  // The caller's own chat context-panel choices; before the `/:id` routes.
+  addChatPanelRoutes(router, container);
 
   router.get(
     '/:id/email',
@@ -776,6 +884,19 @@ export function createUserRouter(container: Container) {
     ValidationMiddleware.validate(updateUserEmailValidationSchema),
     userAdminOrSelfCheck,
     userExists,
+    emailChangeRateLimiter,
+    // Only the owner gets a mail sent; anyone else is refused, and audited, by the controller.
+    (req: AuthenticatedUserRequest, res: Response, next: NextFunction) => {
+      if (req.user?.userId !== req.params.id) {
+        next();
+        return;
+      }
+      void smtpConfigCheck(config.cmBackend, config.scopedJwtSecret)(
+        req,
+        res,
+        next,
+      );
+    },
     async (
       req: AuthenticatedUserRequest,
       res: Response,
@@ -826,6 +947,7 @@ export function createUserRouter(container: Container) {
     ValidationMiddleware.validate(updateUserValidationSchema),
     userAdminOrSelfCheck,
     userExists,
+    emailChangeRateLimiter,
     async (
       req: AuthenticatedUserRequest,
       res: Response,
@@ -844,9 +966,9 @@ export function createUserRouter(container: Container) {
     '/:id',
     authMiddleware.authenticate,
     requireScopes(OAuthScopeNames.USER_DELETE),
-    ValidationMiddleware.validate(UserIdValidationSchema),
+    ValidationMiddleware.validate(DeleteUserValidationSchema),
     userAdminCheck,
-    userExists,
+    userExistsOrRemoved,
     async (
       req: AuthenticatedUserRequest,
       res: Response,
@@ -891,7 +1013,11 @@ export function createUserRouter(container: Container) {
     smtpConfigCheck(config.cmBackend, config.scopedJwtSecret),
     accountTypeCheck,
     ValidationMiddleware.validate(bulkInviteValidationSchema),
-    // attachContainerMiddleware(container),
+    limitInvites((req) =>
+      container
+        .get<UserController>('UserController')
+        .inviteMailOfList(req as AuthenticatedUserRequest),
+    ),
     async (
       req: AuthenticatedUserRequest,
       res: Response,
@@ -900,6 +1026,27 @@ export function createUserRouter(container: Container) {
       try {
         const userController = container.get<UserController>('UserController');
         await userController.addManyUsers(req, res, next);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    '/bulk/invite/check',
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- AuthMiddleware binds authenticate in its constructor
+    authMiddleware.authenticate,
+    requireScopes(OAuthScopeNames.USER_INVITE),
+    accountTypeCheck,
+    ValidationMiddleware.validate(bulkInviteCheckValidationSchema),
+    async (
+      req: AuthenticatedUserRequest,
+      res: Response,
+      next: NextFunction,
+    ) => {
+      try {
+        const userController = container.get<UserController>('UserController');
+        await userController.checkInviteStatus(req, res, next);
       } catch (error) {
         next(error);
       }
@@ -929,6 +1076,11 @@ export function createUserRouter(container: Container) {
     }).getMiddleware,
     // After the upload parser, so the form fields are in the body when the guard reads them.
     requireSessionAuthForFields({ role: isAdminRole }),
+    limitInvites((req) =>
+      container
+        .get<UserController>('UserController')
+        .inviteMailOfFile(req as AuthenticatedUserRequest),
+    ),
     async (
       req: AuthenticatedUserRequest,
       res: Response,
@@ -950,7 +1102,11 @@ export function createUserRouter(container: Container) {
     ValidationMiddleware.validate(UserIdValidationSchema),
     smtpConfigCheck(config.cmBackend, config.scopedJwtSecret),
     accountTypeCheck,
-    // attachContainerMiddleware(container),
+    limitInvites((req) =>
+      container
+        .get<UserController>('UserController')
+        .inviteMailOfUser(req as AuthenticatedUserRequest),
+    ),
     async (
       req: AuthenticatedUserRequest,
       res: Response,

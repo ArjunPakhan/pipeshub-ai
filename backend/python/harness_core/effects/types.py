@@ -90,6 +90,9 @@ class ToolContext:
     # The digest of the arguments the model called with, which that interaction is keyed on: an approved edit runs
     # other arguments under the same identity.
     args_digest: str | None = None
+    # The ``name`` the model's ``call_tool`` named, when the call came through it: ``args_digest`` is then the digest of
+    # that wrapper ``{name, arguments}``, not of the arguments the tool runs with. None: called directly.
+    called_as: str | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +131,10 @@ class ToolExecution:
     # from a public address (WP-83). Read only by a tool declared with a ``HostClaim`` rule; public readers are also
     # journaled as ``labels.confidentiality`` with public readers and no sources. Only host code sets it.
     provenance: ResultProvenance | None = None
+    # The hosts a page fetch read from, as the fetch itself says (``ToolOutput.read_hosts``). Not journaled.
+    read_hosts: tuple[str, ...] = ()
+    # The addresses it connected to for that page (``ToolOutput.read_addresses``). Not journaled.
+    read_addresses: tuple[str, ...] = ()
 
     @property
     def public(self) -> bool:

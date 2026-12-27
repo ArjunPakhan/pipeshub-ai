@@ -10,7 +10,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.config.constants.arangodb import Connectors, ProgressStatus, RecordRelations
-from app.connectors.sources.zammad.access import GroupReaders, RoleAccess, UserAccess
+from app.ee.permission_sync.zammad_access import GroupReaders, RoleAccess, UserAccess
 from app.connectors.sources.zammad.connector import (
     ATTACHMENT_ID_PARTS_COUNT,
     BATCH_SIZE_KB_ANSWERS,
@@ -52,6 +52,7 @@ def mock_data_entities_processor():
     proc = MagicMock()
     proc.org_id = "org-zm-fc"
     proc.on_new_app_users = AsyncMock()
+    proc.skips_permission_writes = AsyncMock(return_value=False)
     proc.on_new_record_groups = AsyncMock()
     proc.on_new_records = AsyncMock()
     proc.on_new_user_groups = AsyncMock()
@@ -833,6 +834,8 @@ class TestStreamRecord:
         record = MagicMock(spec=FileRecord)
         record.record_type = RecordType.FILE
         record.external_record_id = "42_1_99"
+        record.record_name = "notes.txt"
+        record.mime_type = "text/plain"
 
         resp = await connector.stream_record(record)
         assert resp.status_code == 200

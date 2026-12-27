@@ -42,7 +42,6 @@ from app.agents.agent_loop.loops.orchestrator import (
 from app.harness.citations import CHILD_SOURCES_KEY
 from harness_core.engines.events import PlanItem
 from harness_core.journal.children import ChildGrantRequest, ChildRequest
-from harness_core.journal.types import NewEvent
 from harness_core.kernel.core.messages import AssistantMessage, TextPart, ToolCall
 from harness_core.kernel.durable.delegation import (
     TASK_ID,
@@ -70,6 +69,7 @@ if TYPE_CHECKING:
     from app.agent_loop_lib.tools.registry import ToolRegistry
     from app.harness.citations import CitationJournal
     from harness_core.effects.types import ToolEffect
+    from harness_core.journal.types import NewEvent
     from harness_core.kernel.core.tool_schema import ToolSchema
     from harness_core.kernel.durable.ports import RunEndingOutcome, TurnResult
     from harness_core.kernel.fold import RunState
@@ -99,6 +99,8 @@ DETACH_REFUSED = (
     "Call spawn_agent again without detach."
 )
 _REF = re.compile(r"\bref(\d+)\b")
+# A link's label that is the number of its own ref: "[124](ref124)".
+_OWN_NUMBER = re.compile(r"\[\s*(\d+)\s*\](?=\((?:https?://)?(ref\1)\b)")
 
 PhaseName = Literal["plan", "finalize", "programmatic", "dispatch", "verify"]
 
@@ -375,10 +377,19 @@ def planning_message(registry: ToolRegistry) -> str:
 # ---- the sub-agent a spawn builds ----
 
 
+def without_coordinator_memory_tools(names: Sequence[str]) -> list[str]:
+    """``names`` less the tools only the coordinator the person talks to holds (``forget_memory``, ADR-MEM-04). The one
+    rule for every way a child gets its tools: the default pool, an explicit ``tools`` argument, a domain agent's."""
+    from app.agents.agent_loop.loops.orchestrator import COORDINATOR_MEMORY_TOOLS
+
+    return [n for n in names if n not in COORDINATOR_MEMORY_TOOLS]
+
+
 def sub_agent_pool(names: Sequence[str]) -> list[str]:
     """The tools a sub-agent with no ``tools`` of its own is given: the run's, but planning and spawning, which only
-    the run that delegates can do (a sub-agent offered them planned, then failed its spawn: QA-CLASSIC-FU-5)."""
-    return [n for n in names if n not in COORDINATION_TOOLS]
+    the run that delegates can do (a sub-agent offered them planned, then failed its spawn: QA-CLASSIC-FU-5), and
+    ``forget_memory``, which only the coordinator the person talks to holds (ADR-MEM-04, MEM04-FU-2)."""
+    return without_coordinator_memory_tools([n for n in names if n not in COORDINATION_TOOLS])
 
 
 def not_for_sub_agent(name: str) -> str:
@@ -421,6 +432,7 @@ def define_sub_agent(
     role = str(arguments.get("role") or "")
     tools = arguments.get("tools")
     names = [str(t) for t in cast("list[Any]", tools)] if isinstance(tools, list) else list(pool)
+    names = without_coordinator_memory_tools(names)
     if names:
         expanded = registry.expand_tool_names(names)
         if len(expanded) == 1:
@@ -428,7 +440,7 @@ def define_sub_agent(
             if isinstance(tool, AgentTool) and not tool.share_parent_results:
                 return SubAgentDefinition(
                     role=role,
-                    tool_names=tuple(tool.spec.tool_names),
+                    tool_names=tuple(without_coordinator_memory_tools(tool.spec.tool_names)),
                     max_turns=tool.spec.max_turns,
                     domain_agent=tool.name,
                 )
@@ -794,7 +806,7 @@ class DeepCitations:
     def adopt(
         self, sources: dict[str, Any], output: JsonValue, call_id: str
     ) -> tuple[JsonValue, tuple[NewEvent, ...]]:
-        from app.harness.citations import EVENT
+        from app.harness.citations import citations_event
         from app.utils.chat_helpers import CitationRefMapper
 
         state = self._context.tool_state
@@ -810,6 +822,8 @@ class DeepCitations:
                     renumbered[str(entry.get("ref"))] = mapper.get_or_create_ref(str(entry["url"]))
         _merge(state, sources)
         if isinstance(output, str) and renumbered:
+            # Beside another ref the old number would read as a figure of the sentence (``is_citation_label``).
+            output = _OWN_NUMBER.sub(lambda m: "[source]" if renumbered.get(m[2], m[2]) != m[2] else m[0], output)
             output = _REF.sub(lambda m: renumbered.get(m.group(0), m.group(0)), output)
         delta = self._journal.delta(call_id)
         self._log.info(
@@ -819,7 +833,7 @@ class DeepCitations:
             moved=sum(1 for child, parent in renumbered.items() if child != parent),
         )
         # Not critical, as the presenter journals every other delta: a fold on resume skips what it does not read.
-        events = (NewEvent(EVENT, delta, critical=False),) if delta else ()
+        events = (citations_event(delta, log=self._log),) if delta else ()
         return output, events
 
 
@@ -828,8 +842,12 @@ def _merge(state: dict[str, Any], sources: Mapping[str, Any]) -> None:
     restore applies a delta (refs aside: they are re-numbered)."""
     from app.agents.actions.knowledge_graph.ops.results import (
         dedupe_append_final_results,
+        dedupe_append_tool_records,
     )
+    from app.harness.citations import keep_stubs, restore_known, untrimmed
 
+    keep_stubs(state, sources)
+    sources = untrimmed(sources)
     records = sources.get("records")
     if isinstance(records, dict) and records:
         existing = state.get("virtual_record_id_to_result")
@@ -840,15 +858,16 @@ def _merge(state: dict[str, Any], sources: Mapping[str, Any]) -> None:
     blocks = sources.get("finalResults")
     if isinstance(blocks, list) and blocks:
         state["final_results"] = dedupe_append_final_results(state.get("final_results") or [], cast("list[Any]", blocks))
-    for key, field in (("tool_records", "toolRecords"), ("web_records", "webRecords")):
-        items = sources.get(field)
-        if isinstance(items, list) and items:
-            existing_items = state.get(key)
-            state[key] = [*(existing_items if isinstance(existing_items, list) else []), *cast("list[Any]", items)]
+    shown = sources.get("toolRecords")
+    if isinstance(shown, list) and shown:
+        state["tool_records"] = dedupe_append_tool_records(state.get("tool_records"), cast("list[Any]", shown))
+    web = sources.get("webRecords")
+    if isinstance(web, list) and web:
+        existing_web = state.get("web_records")
+        state["web_records"] = [*(existing_web if isinstance(existing_web, list) else []), *cast("list[Any]", web)]
     known = sources.get("knownRecordIds")
     if isinstance(known, list) and known:
-        current = state.get("known_record_ids")
-        state["known_record_ids"] = (current if isinstance(current, set) else set()) | {str(k) for k in cast("list[Any]", known)}
+        restore_known(state, cast("list[Any]", known))
 
 
 # ---- the child's side ----

@@ -1,5 +1,5 @@
 // start / stop / status / health. The launcher owns every other process: PostgreSQL, the Python services process_monitor.sh
-// starts (each its own process, with its own database login), the placement and fold workers, and the Node API. Each runs in its
+// starts (each its own process, with its own database login), the placement, fold and upkeep workers, and the Node API. Each runs in its
 // own process group, so a stop reaches its worker pools.
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import {
@@ -9,7 +9,7 @@ import {
 import { join, resolve as resolvePath } from "node:path";
 import {
   type Ctx, HOST, type Layout, PY_SERVICES, type Ports, type ProcessName, type Secrets, apiUrl, defaultDataDir, layout,
-  isFree, loadSecrets, pickPorts, postgresConf, readJson, redact, schemaEnv, serviceEnvs, writeJson,
+  isFree, loadSecrets, outboundInput, outboundOutput, pickPorts, postgresConf, readJson, redact, schemaEnv, serviceEnvs, writeJson,
 } from "./config.ts";
 
 export type Emit = (event: Record<string, unknown>) => void;
@@ -95,6 +95,19 @@ export const groupAlive = (pgid: number): boolean => {
   if (pgid <= 1) return false;
   try { process.kill(-pgid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== "ESRCH"; }
 };
+
+// process_monitor.sh's order: indexing reads record content from the connector and writes through Node (and calls embedding
+// and docling) until its consumer stops, so query and indexing stop first, the connector next, then the rest.
+const STOP_ORDER: ProcessName[][] = [["query", "indexing"], ["connectors"]];
+// process_monitor.sh's drain wait (its floor), shared by both groups above. Here it bounds indexing's lifespan teardown and the
+// unwind of the records its PostgreSQL consumer cancels; an attempt still unwinding after it is killed and counts, as in compose.
+const DRAIN_WAIT_S = 40;
+
+/** SIGTERM to each group, then wait until every group is gone or `until` passes. */
+async function terminate(pgids: number[], until: number): Promise<void> {
+  pgids.forEach((p) => group(p, "SIGTERM"));
+  while (Date.now() < until && pgids.some(groupAlive)) await sleep(200);
+}
 
 /** SIGKILL is not proof of exit (a process in an uninterruptible wait outlives it): wait until each group is gone, or throw. */
 async function killGroups(pgids: number[], waitMs = 10_000): Promise<void> {
@@ -187,16 +200,17 @@ class StartError extends Error {
   constructor(code: string, message: string) { super(message); this.code = code; }
 }
 
-/** Run a command to completion in its own process group, output to logs/<name>.log; on failure throw with the tail of the log, secrets masked. */
-function runStep(c: Ctx, steps: Steps, name: string, cmd: string, args: string[], env: Record<string, string>, cwd: string): Promise<void> {
-  if (steps.cancelled) return Promise.reject(new Cancelled());
-  const log = join(c.layout.logs, `${name}.log`), fd = openSync(log, "a", 0o600);
+/**
+ * Records `p` as the step running now, so that a stop (or, after a crash, the next start) can end it, and waits for it.
+ * `ended` is the event that says it is over; `failure` says what an end that no stop asked for means.
+ */
+function awaitStep(
+  steps: Steps, name: string, p: ChildProcess, ended: "exit" | "close", failure: (code: number | null, sig: NodeJS.Signals | null) => Error | undefined,
+): Promise<void> {
   return new Promise((res, rej) => {
-    const p = spawn(cmd, args, { cwd, env, detached: true, stdio: ["ignore", fd, fd] });
     steps.current = p;
     let recordErr: Error | undefined;
     const done = (err?: Error) => {
-      closeSync(fd);
       err ??= recordErr;
       if (steps.current === p) {
         steps.current = undefined;
@@ -206,14 +220,44 @@ function runStep(c: Ctx, steps: Steps, name: string, cmd: string, args: string[]
       err ? rej(err) : res();
     };
     p.once("error", (e) => done(e));
-    p.once("exit", (code, sig) => {
-      if (steps.cancelled) return done(new Cancelled());
-      done(code === 0 ? undefined : new Error(redact(`${name} failed (${code ?? sig}); see ${log}\n${tail(log)}`, c.secrets)));
-    });
+    p.once(ended, (code: number | null, sig: NodeJS.Signals | null) => done(steps.cancelled ? new Cancelled() : failure(code, sig)));
     // Recorded once the handlers are in place: if the record fails, the step is still awaited (a pg_ctl start's server must be
     // up and in postmaster.pid before the shutdown looks for it) and its failure comes after.
     try { steps.onSpawn?.(name, p.pid); } catch (e) { recordErr = e as Error; }
   });
+}
+
+/** Run a command to completion in its own process group, output to logs/<name>.log; on failure throw with the tail of the log, secrets masked. */
+function runStep(c: Ctx, steps: Steps, name: string, cmd: string, args: string[], env: Record<string, string>, cwd: string): Promise<void> {
+  if (steps.cancelled) return Promise.reject(new Cancelled());
+  const log = join(c.layout.logs, `${name}.log`), fd = openSync(log, "a", 0o600);
+  const p = spawn(cmd, args, { cwd, env, detached: true, stdio: ["ignore", fd, fd] });
+  return awaitStep(steps, name, p, "exit", (code, sig) =>
+    code === 0 ? undefined : new Error(redact(`${name} failed (${code ?? sig}); see ${log}\n${tail(log)}`, c.secrets)),
+  ).finally(() => closeSync(fd));
+}
+
+/**
+ * A step whose output is read, not logged (it can hold a proxy password). Killed after `timeoutMs`; a failure carries the
+ * last line it wrote to stderr.
+ */
+async function readStep(
+  steps: Steps, name: string, cmd: string, args: string[], env: Record<string, string>, cwd: string, timeoutMs = 30_000,
+): Promise<{ stdout: string; stderr: string }> {
+  if (steps.cancelled) throw new Cancelled();
+  const p = spawn(cmd, args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "", stderr = "", timedOut = false;
+  p.stdout!.setEncoding("utf8").on("data", (chunk) => (stdout += chunk));
+  p.stderr!.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+  const timer = setTimeout(() => { timedOut = true; if (p.pid) group(p.pid, "SIGKILL"); }, timeoutMs);
+  try {
+    await awaitStep(steps, name, p, "close", (code, sig) => {
+      if (code === 0) return undefined;
+      const last = stderr.trim().split("\n").pop()?.replace(/^[\w.]*(Error|Exception): /, "");
+      return new Error(timedOut ? "timed out" : last || `exit ${code ?? sig}`);
+    });
+  } finally { clearTimeout(timer); }
+  return { stdout, stderr };
 }
 
 // Also gives every login that already exists its password from secrets.json: bootstrap_roles sets one only when it creates the
@@ -317,6 +361,30 @@ export async function waitHealthy(url: string, timeoutS: number, stillUp: () => 
   return false;
 }
 
+/**
+ * The proxy and private CA settings of every process, worked out by the same helper process_monitor.sh runs. An unusable value
+ * throws with the helper's message, which names the variable and never its value.
+ */
+async function outboundEnv(lay: Layout, steps: Steps, h: NodeJS.ProcessEnv = process.env): Promise<Record<string, string>> {
+  const input = outboundInput(h, process.cwd());
+  if (!input) {
+    const unused = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"].filter((k) => h[k]);
+    if (unused.length) {
+      process.stderr.write(`${unused.join(", ")} set but not passed to PipesHub: set PIPESHUB_HTTPS_PROXY / PIPESHUB_HTTP_PROXY to use a proxy.\n`);
+    }
+    return {};
+  }
+  const env = {
+    PATH: h.PATH ?? "/usr/bin:/bin", HOME: lay.home, LANG: "C.UTF-8", PYTHONDONTWRITEBYTECODE: "1",
+    ...(h.TMPDIR ? { TMPDIR: h.TMPDIR } : {}), ...input,
+  };
+  const { stdout, stderr } = await readStep(steps, "outbound_proxy", lay.python, ["-m", "app.utils.outbound_proxy"], env, lay.pythonDir)
+    .catch((e: Error) => { throw e instanceof Cancelled ? e : new Error(`the proxy or CA settings cannot be applied: ${e.message}`); });
+  // Its warnings (a variable it ignores) are said once, here: the processes get the cleared value.
+  process.stderr.write(stderr);
+  return { ...input, ...outboundOutput(stdout) };
+}
+
 /** Exit codes of `start`: 0 stopped on request, 1 start-up failed, 3 a service died. */
 export async function start(o: Options, emit: Emit): Promise<number> {
   const { bundle, dataDir, lay } = resolve(o);
@@ -404,6 +472,9 @@ export async function start(o: Options, emit: Emit): Promise<number> {
     await reapLeftovers(dataDir, lay, previous, false);
     delete state.leftover; save();
     if (stopping) throw new Cancelled();
+    // Before anything is created: a bad value stops the start here.
+    const outbound = await outboundEnv(lay, steps);
+    if (stopping) throw new Cancelled();
     const raw = readJson<unknown>(join(dataDir, "ports.json"));
     const saved = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Partial<Ports>) : undefined;
     // Without the saved web port an existing database would get a new one its stored addresses do not match.
@@ -420,7 +491,7 @@ export async function start(o: Options, emit: Emit): Promise<number> {
       throw new StartError("port_in_use", `port ${saved!.api} on 127.0.0.1 is in use by another program; PipesHub's stored addresses use it. Stop that program and start again.`);
     }
     writeJson(join(dataDir, "ports.json"), ports);
-    const c: Ctx = { layout: lay, ports, secrets };
+    const c: Ctx = { layout: lay, ports, secrets, outbound };
     state.ports = ports; state.url = apiUrl(c); save();
     await startPostgres(c, emit, steps);
     state.postgresPid = postmasterPid(lay); save();
@@ -431,6 +502,7 @@ export async function start(o: Options, emit: Emit): Promise<number> {
     for (const svc of PY_SERVICES) spawnService(svc, lay.python, ["-m", `app.${svc}_main`], lay.pythonDir, envs[svc]);
     spawnService("placement", lay.python, ["-m", "db.maintain", "placement", "--watch"], lay.appDir, envs.placement);
     spawnService("fold", lay.python, ["-m", "db.maintain", "fold", "--watch"], lay.appDir, envs.fold);
+    spawnService("upkeep", lay.python, ["-m", "db.maintain", "upkeep", "--watch"], lay.appDir, envs.upkeep);
     spawnService("node", lay.node, ["dist/index.js"], lay.backendDir, envs.node);
     progress(emit, "health");
     const ok = await waitHealthy(`http://${HOST}:${ports.api}`, o.healthTimeoutS ?? 300, () => !stopping);
@@ -448,10 +520,11 @@ export async function start(o: Options, emit: Emit): Promise<number> {
   // The phase is only for status: a failed write (a full disk) must not keep the processes below running.
   state.phase = "stopping"; try { save(); } catch { /* best effort */ }
   emit({ event: "stopping" });
-  const pids = [...procs.values()].map((p) => p.pid).filter((p): p is number => !!p);
-  pids.forEach((p) => group(p, "SIGTERM"));
-  const until = Date.now() + (o.stopWaitS ?? 30) * 1000;
-  while (Date.now() < until && pids.some((p) => alive(p))) await sleep(200);
+  const pidsOf = (names: ProcessName[]) => names.map((n) => procs.get(n)?.pid).filter((p): p is number => !!p);
+  const drainUntil = Date.now() + DRAIN_WAIT_S * 1000;
+  for (const names of STOP_ORDER) await terminate(pidsOf(names), drainUntil);
+  await terminate(pidsOf([...procs.keys()].filter((n) => !STOP_ORDER.flat().includes(n))), Date.now() + (o.stopWaitS ?? 30) * 1000);
+  const pids = pidsOf([...procs.keys()]);
   let failed: Error | undefined;
   try { await killGroups(pids); } catch (e) { failed = e as Error; }
   try { await stopPostgres(lay); } catch (e) { failed ??= e as Error; }
@@ -521,8 +594,8 @@ export async function stop(o: Options, emit: Emit): Promise<number> {
 }
 
 // Long enough for a launcher that is still cleaning up a crashed run (a leftover step: up to 70 s; pg_ctl stop: up to 60 s) to
-// finish that cleanup, see the signal, and stop its own services (stopWaitS).
-const launcherStopMs = (o: Options) => ((o.stopWaitS ?? 30) + 140) * 1000;
+// finish that cleanup, see the signal, and stop its own services (DRAIN_WAIT_S, then stopWaitS).
+const launcherStopMs = (o: Options) => (DRAIN_WAIT_S + (o.stopWaitS ?? 30) + 140) * 1000;
 
 async function stopPid(pid: number, dataDir: string, lay: Layout, o: Options, emit: Emit): Promise<number> {
   try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }

@@ -3,8 +3,8 @@
 In per-user mode a team connector shows each user only what the source returns to that user's own
 credential (app.connectors.core.base.user_access). These routes let any member of the connector's
 organisation connect, see and remove their own connection, and let an admin see and remove anyone's.
-They never return a credential. A connector that is missing, of another organisation, or not in
-per-user mode answers with the same 404.
+They never return a credential. A connector that is missing, of another organisation, not in
+per-user mode, or whose access limit keeps the caller out answers with the same 404.
 
 A user connects either by pasting a token or by signing in with the source (OAuth) through the
 connector's own OAuth app. The sign-in returns to the same callback page as the connector's own
@@ -19,21 +19,31 @@ sign-in must still be an account with that user's email.
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import json
 import logging
+import secrets
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
+from app import platform_events
+from app.api.connection_limit import (
+    connector_page_inside_connection,
+    keep_connector_inside_connection,
+)
 from app.api.middlewares.auth import is_request_admin, require_scopes
-from app.config.configuration_service import delete_config_confirmed
+from app.config.configuration_service import NO_CHANGE, delete_config_confirmed
 from app.config.constants.arangodb import CollectionNames
 from app.config.constants.http_status_code import HttpStatusCode
 from app.config.constants.service import OAuthScopes
 from app.connectors.core.base.data_store.graph_data_store import GraphDataStore
+from app.connectors.core.base.token_service.oauth_revoke import (
+    revoke_user_connection_grant,
+)
 from app.connectors.core.base.token_service.oauth_service import OAuthProvider
 from app.connectors.core.base.user_access import (
     METHOD_OAUTH,
@@ -57,6 +67,7 @@ from app.connectors.core.base.user_access import (
     save_connection,
     save_invite,
     sign_in_path,
+    was_removed,
 )
 from app.connectors.core.base.user_access_invites import (
     ConnectRequest,
@@ -64,6 +75,10 @@ from app.connectors.core.base.user_access_invites import (
 )
 from app.connectors.core.registry.connector_builder import ConnectorScope
 from app.connectors.core.sync.sync_dispatcher import SyncSpec, get_dispatcher
+from app.connectors.services.ungranted_records import (
+    build_processor,
+    delete_ungranted_records,
+)
 from app.connectors.sources.notion.per_user import (
     CONNECTOR_TYPE as NOTION_CONNECTOR_TYPE,
 )
@@ -77,6 +92,7 @@ from app.connectors.sources.notion.per_user import (
 from app.core.org_context import OrgContext, bind, current_org_id, spawn_detached
 from app.services.cache.invalidation_hooks import notify_connector_permissions_changed
 from app.services.graph_db.interface.graph_db_provider import IGraphDBProvider  # noqa: TC001 - FastAPI reads the annotation at runtime
+from app.services.janitor.switches import PER_USER_DISCONNECT_DELETE, load_switches
 from app.utils.time_conversion import get_epoch_timestamp_in_ms
 from app.utils.user_lookup import (
     await_or_503,
@@ -84,6 +100,7 @@ from app.utils.user_lookup import (
     get_org_or_503,
     get_user_or_503,
 )
+from app.utils.user_messages import action_failed
 
 if TYPE_CHECKING:
     import asyncio
@@ -105,6 +122,7 @@ _MAX_LINK_TOKEN_LENGTH = 300
 _MAX_INVITES = 500
 _ROSTER_PAGE_MAX = 100
 _LINK_GONE = "This link has expired or was already used."
+_NO_EMAIL = "Your account has no email address, and per-user connectors need one. Ask your admin to add it."
 _SOURCE_NAMES = {NOTION_CONNECTOR_TYPE: "Notion"}
 # Roster order: who needs attention first.
 _STATUS_ORDER = ("needs_reconnect", "not_invited", "invited", "opted_out", "connected", "no_account")
@@ -143,10 +161,45 @@ async def _per_user_connector(request: Request, connector_id: str, graph_provide
     return {**app, "config": config}
 
 
+async def _refuse_outside_limit(
+    graph_provider: IGraphDBProvider, app: dict[str, Any], connector_id: str, user: dict[str, Any], *, is_admin: bool,
+) -> None:
+    """404, as for a connector that does not exist, when the connector's access limit keeps ``user`` out of it. The store
+    weighs the limit, as for the lists (``apply_access_limit``). An admin sees every connector."""
+    if app.get("accessLimit") is None or is_admin:
+        return
+    shown = await await_or_503(graph_provider.get_user_connector_instances(
+        CollectionNames.APPS.value, str(user.get("userId")), str(current_org_id()),
+        ConnectorScope.TEAM.value, ConnectorScope.PERSONAL.value, apply_access_limit=True, raise_on_error=True,
+    ))
+    if connector_id not in {str(a.get("_key") or a.get("id")) for a in shown}:
+        raise _not_found()
+
+
+async def _member_connector(
+    request: Request, connector_id: str, graph_provider: IGraphDBProvider, user: dict[str, Any], *, is_admin: bool,
+) -> dict[str, Any]:
+    """``_per_user_connector`` for a member's own connection. The caller is read before it, so a caller who cannot
+    connect gets the same answer whether the connector exists or not."""
+    app = await _per_user_connector(request, connector_id, graph_provider)
+    await _refuse_outside_limit(graph_provider, app, connector_id, user, is_admin=is_admin)
+    return app
+
+
 async def _caller(request: Request, graph_provider: IGraphDBProvider) -> dict[str, Any]:
-    user = await get_user_or_503(graph_provider, request.state.user.get("userId"))
-    if not user or not (user.get("id") or user.get("_key")) or not user.get("email"):
-        raise HTTPException(status_code=HttpStatusCode.UNAUTHORIZED.value, detail="Unknown user")
+    """The signed-in caller's graph user. Only a request with no user is a 401: the bearer is already verified."""
+    user_id = request.state.user.get("userId")
+    if not user_id:
+        raise HTTPException(status_code=HttpStatusCode.UNAUTHORIZED.value, detail="Authentication required")
+    user = await get_user_or_503(graph_provider, user_id)
+    if not user:
+        raise HTTPException(status_code=HttpStatusCode.NOT_FOUND.value, detail="User not found.")
+    if not (user.get("id") or user.get("_key")):
+        logger.error("user_access.caller_malformed user_id=%s", user_id)
+        raise HTTPException(status_code=HttpStatusCode.INTERNAL_SERVER_ERROR.value, detail=action_failed("check your access"))
+    if not user.get("email"):
+        # Grants a per-user sync writes go to the user's email.
+        raise HTTPException(status_code=HttpStatusCode.FORBIDDEN.value, detail=_NO_EMAIL)
     return user
 
 
@@ -199,21 +252,28 @@ async def list_my_per_user_connectors(
     request: Request, graph_provider: IGraphDBProvider = Depends(get_graph_provider)
 ) -> dict[str, Any]:
     """The organisation's per-user connectors, each with whether the caller has connected. Only names and ids:
-    any member may see that the connector exists, since connecting to it is how they get its content."""
+    any member may see that the connector exists, since connecting to it is how they get its content, unless its
+    access limit keeps them out of it. An admin sees every one, with its ``accessLimit``."""
     org_id = current_org_id()
     user = await _caller(request, graph_provider)
     user_id = str(user.get("userId"))
+    is_admin = is_request_admin(request)
     if not org_id:
         return {"connectors": []}
     config_service = _config_service(request)
     out: list[dict[str, Any]] = []
     for connector_type in sorted(_SUPPORTED_TYPES):
-        documents, _ = await graph_provider.get_filtered_connector_instances(
-            collection=CollectionNames.APPS.value, edge_collection=CollectionNames.ORG_APP_RELATION.value,
-            org_id=org_id, user_id=user_id, scope=ConnectorScope.TEAM.value, limit=200,
-            is_admin=True, is_active=True, connector_type_filter=connector_type,
-        )
-        for app in documents:
+        async def read(*, page: int, limit: int, connector_type: str = connector_type) -> dict[str, Any]:
+            documents, total = await await_or_503(graph_provider.get_filtered_connector_instances(
+                collection=CollectionNames.APPS.value, edge_collection=CollectionNames.ORG_APP_RELATION.value,
+                org_id=org_id, user_id=user_id, scope=ConnectorScope.TEAM.value, skip=(page - 1) * limit, limit=limit,
+                is_admin=True, is_active=True, connector_type_filter=connector_type, raise_on_error=True,
+                # every per-user connector, linked or not; a limited one only to whom its limit admits, all of them to an admin
+                apply_access_limit=not is_admin,
+            ))
+            return {"connectors": documents, "pagination": {"hasNext": page * limit < total}}
+
+        for app in (await connector_page_inside_connection(request, read, page=1, limit=200))["connectors"]:
             connector_id = str(app.get("_key") or app.get("id") or "")
             if not connector_id or app.get("type") != connector_type:
                 continue
@@ -223,7 +283,7 @@ async def list_my_per_user_connectors(
             status = _status(await get_connection(config_service, connector_id, user_id), config)
             invite = await get_invite(config_service, connector_id, user_id)
             out.append({
-                "connectorId": connector_id, "name": app.get("name"), "type": connector_type, **status,
+                "connectorId": connector_id, "name": app.get("name"), "type": connector_type, "accessLimit": app.get("accessLimit"), **status,
                 "invited": invite is not None and invite.send_count > 0,
                 "optedOut": invite is not None and invite.opted_out,
             })
@@ -232,19 +292,19 @@ async def list_my_per_user_connectors(
 
 @user_access_router.get(
     "/api/v1/connectors/{connector_id}/user-access",
-    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_READ))],
+    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_READ)), Depends(keep_connector_inside_connection)],
 )
 async def get_my_connection(
     connector_id: str, request: Request, graph_provider: IGraphDBProvider = Depends(get_graph_provider)
 ) -> dict[str, Any]:
-    app = await _per_user_connector(request, connector_id, graph_provider)
     user = await _caller(request, graph_provider)
+    app = await _member_connector(request, connector_id, graph_provider, user, is_admin=is_request_admin(request))
     return _status(await get_connection(_config_service(request), connector_id, str(user.get("userId"))), app["config"])
 
 
 @user_access_router.post(
     "/api/v1/connectors/{connector_id}/user-access",
-    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_WRITE))],
+    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_WRITE)), Depends(keep_connector_inside_connection)],
 )
 async def connect_my_account(
     connector_id: str,
@@ -252,8 +312,8 @@ async def connect_my_account(
     token: str = Body(..., embed=True, min_length=1, max_length=_MAX_TOKEN_LENGTH),
     graph_provider: IGraphDBProvider = Depends(get_graph_provider),
 ) -> dict[str, Any]:
-    app = await _per_user_connector(request, connector_id, graph_provider)
     user = await _caller(request, graph_provider)
+    app = await _member_connector(request, connector_id, graph_provider, user, is_admin=is_request_admin(request))
     connection = await _connect(request, graph_provider, app, connector_id, user, token.strip(), method=METHOD_TOKEN)
     return _status(connection, app["config"])
 
@@ -356,7 +416,7 @@ async def _drop_links(config_service: Any, connector_id: str, user_id: str) -> N
 
 @user_access_router.get(
     "/api/v1/connectors/{connector_id}/user-access/oauth/authorize",
-    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_WRITE))],
+    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_WRITE)), Depends(keep_connector_inside_connection)],
 )
 async def start_my_sign_in(
     connector_id: str, request: Request, graph_provider: IGraphDBProvider = Depends(get_graph_provider)
@@ -364,19 +424,24 @@ async def start_my_sign_in(
     """The URL that signs the caller in with Notion through the connector's OAuth app. The sign-in
     returns to the connector OAuth callback page, which completes it (``complete_user_sign_in``)."""
     started_at = get_epoch_timestamp_in_ms()
-    await _per_user_connector(request, connector_id, graph_provider)
     user = await _caller(request, graph_provider)
+    await _member_connector(request, connector_id, graph_provider, user, is_admin=is_request_admin(request))
     return {"authorizationUrl": await _authorization_url(
         request, connector_id, str(user.get("userId")), started_at=started_at)}
 
 
 async def _authorization_url(
-    request: Request, connector_id: str, user_id: str, *, started_at: int, link_user: bool = False
+    request: Request, connector_id: str, user_id: str, *, started_at: int, link_user: bool = False,
+    browser_key: str = "",
 ) -> str:
     """Where to send ``user_id`` to sign in with Notion. Its state is kept for that user only.
 
     ``started_at`` is when the request arrived, before anything was checked: a removal any time after is
-    newer, so it undoes whatever this sign-in saves (save_connection), in any process."""
+    newer, so it undoes whatever this sign-in saves (save_connection), in any process.
+
+    ``browser_key`` binds a connect link's sign-in to the browser that started it (``_browser_mark``). Its URL carries a
+    state of its own, not the provider's: a server from before the check compares with the provider's, so during an
+    upgrade it refuses the sign-in instead of finishing it unchecked."""
     config_service = _config_service(request)
     try:
         oauth_config = await user_oauth_config(
@@ -391,13 +456,18 @@ async def _authorization_url(
         url = await provider.start_authorization(owner="user")
     finally:
         await provider.close()
-    session = sign_in_path(connector_id, user_id)
-    stored = await config_service.get_config(session, use_cache=False, keep_in_cache=False, raise_on_error=True)
-    if isinstance(stored, dict):
-        await config_service.set_config(session, {**stored, "startedAt": started_at}, keep_in_cache=False)
     parts = urlparse(url)
     query = parse_qs(parts.query)
-    query["state"] = [_encode_sign_in_state(query["state"][0], connector_id, user_id if link_user else None)]
+    started = query["state"][0]
+    link_state = secrets.token_urlsafe(32) if browser_key else ""
+    await config_service.update_config(
+        sign_in_path(connector_id, user_id),
+        # Only on the sign-in of this state: a newer one of the same person may have taken its place meanwhile.
+        lambda stored: {**stored, "startedAt": started_at, "browser": _browser_mark(browser_key), "linkState": link_state}
+        if isinstance(stored, dict) and (stored.get("oauth") or {}).get("state") == started else NO_CHANGE,
+        keep_in_cache=False,
+    )
+    query["state"] = [_encode_sign_in_state(link_state or started, connector_id, user_id if link_user else None)]
     return urlunparse(parts._replace(query=urlencode(query, doseq=True)))
 
 
@@ -410,6 +480,11 @@ def _encode_sign_in_state(state: str, connector_id: str, link_user: str | None =
         data[_LINK_USER_STATE_KEY] = link_user
         data[_LINK_ORG_STATE_KEY] = current_org_id()
     return base64.urlsafe_b64encode(json.dumps(data).encode()).decode()
+
+
+def _browser_mark(browser_key: str) -> str:
+    """What is kept of the key the starting browser was given: a digest, "" for a sign-in that has none."""
+    return hashlib.sha256(browser_key.encode()).hexdigest() if browser_key else ""
 
 
 def is_user_sign_in_state(state_data: object) -> bool:
@@ -445,7 +520,10 @@ async def complete_user_sign_in(
     signed out on an error, and one user's failed sign-in must not do that to everyone's connector."""
     try:
         user = await _caller(request, graph_provider)
-        await _complete_user_sign_in(request, graph_provider, user, connector_id=connector_id, state=state, code=code)
+        await _complete_user_sign_in(
+            request, graph_provider, user, connector_id=connector_id, state=state, code=code,
+            is_admin=is_request_admin(request),
+        )
     except Exception as e:
         if not isinstance(e, _SignInFailed):
             logger.warning("Notion sign-in for connector %s failed: %s", connector_id, e)
@@ -459,11 +537,14 @@ async def complete_user_sign_in(
 
 async def _complete_user_sign_in(
     request: Request, graph_provider: IGraphDBProvider, user: dict[str, Any], *,
-    connector_id: str, state: str, code: str,
+    connector_id: str, state: str, code: str, is_admin: bool = False, browser_key: str | None = None,
 ) -> dict[str, Any]:
-    """Finish ``user``'s sign-in and connect them. Returns the connector."""
+    """Finish ``user``'s sign-in and connect them. Returns the connector.
+
+    ``browser_key`` is given for a connect link, where nobody is signed in: it must be the one the browser that
+    started was given. None for a signed-in caller, who is the proof."""
     try:
-        app = await _per_user_connector(request, connector_id, graph_provider)
+        app = await _member_connector(request, connector_id, graph_provider, user, is_admin=is_admin)
     except HTTPException as e:
         if e.status_code == HttpStatusCode.SERVICE_UNAVAILABLE.value:
             raise
@@ -476,9 +557,16 @@ async def _complete_user_sign_in(
     async with refresh_lock(connector_id, str(user.get("userId"))):
         stored = await config_service.get_config(session, use_cache=False, keep_in_cache=False, raise_on_error=True)
         stored_state = str(((stored or {}).get("oauth") or {}).get("state") or "") if isinstance(stored, dict) else ""
-        if not stored_state or not hmac.compare_digest(stored_state, state):
+        # A connect link's sign-in shows a state of its own (_authorization_url).
+        shown_state = str(stored.get("linkState") or stored_state) if stored_state else ""
+        if not shown_state or not hmac.compare_digest(shown_state, state):
             # Not this user's sign-in in progress: leave it (and theirs) alone.
             raise _SignInFailed("This sign-in has expired or was already used. Start again.")
+        if browser_key is not None and not (
+            browser_key and hmac.compare_digest(str(stored.get("browser") or ""), _browser_mark(browser_key))
+        ):
+            # Sent on to somebody else: their Notion account must not be stored as this user's.
+            raise _SignInFailed("This sign-in was started in another browser. Start again.")
         # Dated from when the sign-in began, not this callback: a removal in between undoes it in any process.
         started_at = int(stored.get("startedAt") or 0) or started_at
         try:
@@ -492,7 +580,7 @@ async def _complete_user_sign_in(
             provider = OAuthProvider(oauth_config, config_service, session)
             try:
                 # Checks the state against the one stored for this caller only.
-                token = await provider.handle_callback(code, state)
+                token = await provider.handle_callback(code, stored_state)
             finally:
                 await provider.close()
             try:
@@ -510,20 +598,27 @@ async def _complete_user_sign_in(
 
 @user_access_router.delete(
     "/api/v1/connectors/{connector_id}/user-access",
-    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_WRITE))],
+    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_WRITE)), Depends(keep_connector_inside_connection)],
 )
 async def disconnect_my_account(
     connector_id: str, request: Request, graph_provider: IGraphDBProvider = Depends(get_graph_provider)
 ) -> dict[str, Any]:
-    app = await _per_user_connector(request, connector_id, graph_provider)
     user = await _caller(request, graph_provider)
-    await _remove(request, graph_provider, connector_id, str(user.get("userId")), str(user.get("id") or user.get("_key")))
+    app = await _per_user_connector(request, connector_id, graph_provider)
+    config_service, user_id = _config_service(request), str(user.get("userId"))
+    if await get_connection(config_service, connector_id, user_id) is None and not await was_removed(
+        config_service, connector_id, user_id
+    ):
+        # Someone connected may always take their own account back, whatever the limit says now. The connection reads as
+        # gone once its removal is marked, before the rest is taken away: asking again finishes a removal that failed.
+        await _refuse_outside_limit(graph_provider, app, connector_id, user, is_admin=is_request_admin(request))
+    await _remove(request, graph_provider, connector_id, user_id, str(user.get("id") or user.get("_key")))
     return _status(None, app["config"])
 
 
 @user_access_router.get(
     "/api/v1/connectors/{connector_id}/user-access/users",
-    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_READ))],
+    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_READ)), Depends(keep_connector_inside_connection)],
 )
 async def list_connected_users(
     connector_id: str, request: Request, graph_provider: IGraphDBProvider = Depends(get_graph_provider)
@@ -537,7 +632,7 @@ async def list_connected_users(
 
 @user_access_router.delete(
     "/api/v1/connectors/{connector_id}/user-access/users/{user_id}",
-    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_WRITE))],
+    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_WRITE)), Depends(keep_connector_inside_connection)],
 )
 async def remove_connected_user(
     connector_id: str, user_id: str, request: Request, graph_provider: IGraphDBProvider = Depends(get_graph_provider)
@@ -557,9 +652,15 @@ async def _remove(
     """Credential first: once it is gone no sync can grant the user anything again. A sign-in
     still waiting for its callback goes too, so it cannot connect the user after they left."""
     config_service = _config_service(request)
+    # Read before the grants go: afterwards nothing says which records were this user's.
+    held = await _held_records(graph_provider, connector_id, user_key) if user_key else []
     async with refresh_lock(connector_id, user_id):
         # Marked first: a connection another process writes after this undoes itself (save_connection).
         await mark_removed(config_service, connector_id, user_id, get_epoch_timestamp_in_ms())
+        # Best effort, while the token is still stored; never blocks the disconnect.
+        await revoke_user_connection_grant(
+            config_service, connector_id, await _connection_or_none(config_service, connector_id, user_id), logger,
+        )
         removed = await delete_connection(config_service, connector_id, user_id)
         # Under the lock too: a sign-in waiting for it must find its session gone, not start an exchange.
         removed = removed and await delete_config_confirmed(config_service, sign_in_path(connector_id, user_id))
@@ -570,6 +671,61 @@ async def _remove(
     await _drop_links(config_service, connector_id, user_id)
     if user_key:
         await _withdraw(graph_provider, connector_id, user_key)
+    if held:
+        org_id = str(current_org_id())
+        task = spawn_detached(
+            _delete_records_only_they_held(request.app.container, graph_provider, connector_id, held, org_id),
+            name=f"per-user-disconnect-delete-{connector_id}",
+        )
+        _BACKGROUND.add(task)
+        task.add_done_callback(_BACKGROUND.discard)
+
+
+async def _connection_or_none(config_service: Any, connector_id: str, user_id: str) -> UserConnection | None:  # noqa: ANN401
+    try:
+        return await get_connection(config_service, connector_id, user_id)
+    except Exception:
+        return None
+
+
+async def _held_records(graph_provider: IGraphDBProvider, connector_id: str, user_key: str) -> list[str]:
+    """The records the user holds a direct grant on; none when that cannot be read (the janitor task catches them)."""
+    try:
+        return [str(r["id"]) for r in await graph_provider.get_user_granted_records(connector_id, user_key) if r.get("id")]
+    except Exception:
+        logger.warning("per_user_disconnect_delete connector=%s outcome=read_failed", connector_id, exc_info=True)
+        platform_events.emit(
+            "connector.disconnect_delete.finished", connector=NOTION_CONNECTOR_TYPE, outcome="read_failed", count=0
+        )
+        return []
+
+
+async def _delete_records_only_they_held(
+    container: Any, graph_provider: IGraphDBProvider, connector_id: str, held: list[str], org_id: str,  # noqa: ANN401
+) -> None:
+    """Delete the records the leaving user held that nobody else can read now."""
+    with bind(OrgContext(org_id, None, "service", "per_user_disconnect", "-")):
+        try:
+            config_service = container.config_service()
+            switches = await load_switches(config_service, PER_USER_DISCONNECT_DELETE, logger)
+            if not switches["enabled"]:
+                return
+            processor = None
+            if not switches["dryRun"]:
+                processor = await build_processor(logger, await container.data_store(), config_service, org_id)
+            gone = await delete_ungranted_records(
+                graph_provider, processor, connector_id, held, dry_run=switches["dryRun"],
+            )
+            outcome = "dry_run" if switches["dryRun"] else "deleted"
+            logger.info("per_user_disconnect_delete connector=%s records=%d outcome=%s", connector_id, len(gone), outcome)
+            platform_events.emit(
+                "connector.disconnect_delete.finished", connector=NOTION_CONNECTOR_TYPE, outcome=outcome, count=len(gone)
+            )
+        except Exception:
+            logger.warning("per_user_disconnect_delete connector=%s outcome=failed", connector_id, exc_info=True)
+            platform_events.emit(
+                "connector.disconnect_delete.finished", connector=NOTION_CONNECTOR_TYPE, outcome="failed", count=0
+            )
 
 
 # ==================== Roster and invites (admin) ====================
@@ -667,7 +823,7 @@ async def _roster(request: Request, graph_provider: IGraphDBProvider, connector_
 
 @user_access_router.get(
     "/api/v1/connectors/{connector_id}/user-access/roster",
-    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_READ))],
+    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_READ)), Depends(keep_connector_inside_connection)],
 )
 async def get_roster(
     connector_id: str,
@@ -693,7 +849,7 @@ async def get_roster(
 
 @user_access_router.post(
     "/api/v1/connectors/{connector_id}/user-access/invites",
-    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_WRITE))],
+    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_WRITE)), Depends(keep_connector_inside_connection)],
 )
 async def send_invites(
     connector_id: str,
@@ -815,7 +971,7 @@ def _notification_service(request: Request) -> Any:  # noqa: ANN401 - the contai
 
 @user_access_router.post(
     "/api/v1/connectors/{connector_id}/user-access/reminders",
-    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_WRITE))],
+    dependencies=[Depends(require_scopes(OAuthScopes.CONNECTOR_WRITE)), Depends(keep_connector_inside_connection)],
 )
 async def set_my_reminders(
     connector_id: str,
@@ -825,8 +981,8 @@ async def set_my_reminders(
     graph_provider: IGraphDBProvider = Depends(get_graph_provider),
 ) -> dict[str, Any]:
     """The caller's "don't remind me" for this connector."""
-    await _per_user_connector(request, connector_id, graph_provider)
     user = await _caller(request, graph_provider)
+    await _member_connector(request, connector_id, graph_provider, user, is_admin=is_request_admin(request))
     return {"optedOut": await _set_opted_out(_config_service(request), connector_id, str(user["userId"]), opted_out=opted_out)}
 
 
@@ -874,12 +1030,13 @@ async def _link_target(
     request: Request, graph_provider: IGraphDBProvider, link: ConnectLink
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The link's user and connector, inside ``_as_user``. 404 when the user is no longer an active
-    member or the connector no longer runs per user."""
+    member, the connector no longer runs per user, or its access limit keeps the user out."""
     user = await _link_user(graph_provider, link.org_id, link.user_id)
     if user is None:
         raise HTTPException(status_code=HttpStatusCode.NOT_FOUND.value, detail=_LINK_GONE)
     try:
-        app = await _per_user_connector(request, link.connector_id, graph_provider)
+        # Nobody is signed in here, so an access limit is weighed as for any member.
+        app = await _member_connector(request, link.connector_id, graph_provider, user, is_admin=False)
     except HTTPException as e:
         if e.status_code == HttpStatusCode.SERVICE_UNAVAILABLE.value:
             raise
@@ -917,9 +1074,11 @@ async def connect_link_authorize(
     link = await _open_link(request, graph_provider, token)
     with _as_user(link.org_id, link.user_id):
         await _link_target(request, graph_provider, link)
+        browser_key = secrets.token_urlsafe(32)
         url = await _authorization_url(
-            request, link.connector_id, link.user_id, started_at=started_at, link_user=True)
-    return {"authorizationUrl": url}
+            request, link.connector_id, link.user_id, started_at=started_at, link_user=True, browser_key=browser_key)
+    # The page keeps the key and sends it back with the code: the URL alone, passed to a colleague, connects nobody.
+    return {"authorizationUrl": url, "browserKey": browser_key}
 
 
 @user_access_router.post("/api/v1/connectors/user-access/link/complete")
@@ -927,10 +1086,12 @@ async def connect_link_complete(
     request: Request,
     code: str = Body(..., embed=True, min_length=1, max_length=4000),
     state: str = Body(..., embed=True, min_length=1, max_length=4000),
+    browser_key: str = Body("", embed=True, alias="browserKey", max_length=200),
     graph_provider: IGraphDBProvider = Depends(get_graph_provider),
 ) -> dict[str, Any]:
     """Finish a sign-in started from a connect link. The state names the user; it only completes
-    when its random part matches the one stored for that user's sign-in. Never raises."""
+    when its random part matches the one stored for that user's sign-in, in the browser that started
+    it. Never raises."""
     try:
         data = json.loads(base64.urlsafe_b64decode(state.encode() + b"=" * (-len(state) % 4)))
         connector_id = str(data["connector_id"])
@@ -946,6 +1107,7 @@ async def connect_link_complete(
                 raise _SignInFailed(_LINK_GONE)
             app = await _complete_user_sign_in(
                 request, graph_provider, user, connector_id=connector_id, state=str(data["state"]), code=code,
+                browser_key=browser_key,
             )
     except Exception as e:
         if not isinstance(e, _SignInFailed):

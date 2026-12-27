@@ -40,11 +40,13 @@ from app.connectors.core.registry.tool_builder import (
     ToolsetBuilder,
     ToolsetCategory,
 )
+from app.modules.agents.context.told_files import told_files_in
+from app.modules.agents.privacy.ledger import CallKind, model_call_scope
 from app.modules.agents.qna.chat_state import ChatState
 from app.sandbox.artifact_upload import upload_bytes_artifact
 from app.services.artifact_registry.models import artifact_owner_id
 from app.utils.conversation_tasks import register_task
-from app.utils.error_class import log_failure
+from app.utils.error_class import error_text, log_failure
 from app.utils.llm import get_image_generation_config
 
 logger = logging.getLogger(__name__)
@@ -322,16 +324,19 @@ class ImageGenerator:
         )
 
         try:
-            if is_edit:
-                images = await adapter.edit(
-                    prompt, input_image=source_image, size=size, n=n,
-                )
-            else:
-                images = await adapter.generate(prompt, size=size, n=n)
+            # A model-written prompt; an edit's source image was read through the
+            # artifact registry, which names it for the answer's label.
+            with model_call_scope("image_generation", CallKind.INSIDE_TOOL):
+                if is_edit:
+                    images = await adapter.edit(
+                        prompt, input_image=source_image, size=size, n=n,
+                    )
+                else:
+                    images = await adapter.generate(prompt, size=size, n=n)
         except NotImplementedError as e:
             logger.warning(
                 "[generate_image] provider=%s does not support image editing: %s",
-                adapter.provider, e,
+                adapter.provider, error_text(e),
             )
             return self._result(False, {
                 "success": False,
@@ -396,7 +401,7 @@ class ImageGenerator:
             file_name_hint=file_name,
             edit_record_id=record_id if is_edit else None,
             # The prompt carries what the request showed the model; an edit also
-            # keeps the edited artifact's earlier versions' sources.
+            # carries the version it was made from (`_fetch_edit_source_image`).
             provenance=request_provenance(self.chat_state, task_id="image_generator.generate_image"),
         )
 
@@ -438,8 +443,7 @@ class ImageGenerator:
         Returns ``(image_bytes, source_name, None)`` on success, or
         ``(None, None, error_result)`` where ``error_result`` is the
         ``(bool, str)`` tuple the tool should return immediately.
-        ``source_name`` is best-effort — it only feeds the retry guidance in
-        the edit-failure path, so a lookup failure must not fail the edit.
+        ``source_name`` only feeds the retry guidance in the edit-failure path.
         """
         if graph_provider is None or blob_store is None:
             return None, None, self._result(False, {
@@ -461,7 +465,11 @@ class ImageGenerator:
         registry = ArtifactRegistryService(graph_provider, blob_store)
         actor = Actor(org_id=org_id, user_id=user_id)
         try:
-            image_bytes = await registry.get_content(actor=actor, artifact_id=record_id)
+            metadata = await registry.resolve(actor=actor, ref=record_id, told=told_files_in(self.chat_state))
+            # The version noted below, whatever is written meanwhile.
+            image_bytes = await registry.get_content(
+                actor=actor, artifact_id=metadata.artifact_id, version=metadata.version,
+            )
         except ArtifactNotFoundError:
             return None, None, self._result(False, {
                 "success": False,
@@ -488,15 +496,13 @@ class ImageGenerator:
                 "error": f"Artifact {record_id!r} has no content to edit",
             })
 
-        source_name: str | None = None
-        try:
-            metadata = await registry.resolve(actor=actor, ref=record_id)
-            source_name = metadata.name if isinstance(metadata.name, str) else None
-        except Exception:
-            logger.debug(
-                "[generate_image] could not resolve source artifact name for %s",
-                record_id, exc_info=True,
-            )
+        from app.agents.agent_loop.artifact_provenance import note_artifact_inputs
+
+        # The edited image was made from what this one was made from too.
+        await note_artifact_inputs(
+            self.chat_state, registry, actor, [{"artifact_id": metadata.artifact_id, "version": metadata.version}],
+        )
+        source_name = metadata.name if isinstance(metadata.name, str) else None
         return image_bytes, source_name, None
 
     async def _add_version_to_artifact(
@@ -524,7 +530,8 @@ class ImageGenerator:
         from app.services.artifact_registry import Actor, ArtifactRegistryService
 
         registry = ArtifactRegistryService(graph_provider, blob_store)
-        actor = Actor(org_id=org_id, user_id=user_id)
+        # The new version is this run's: who may open it is judged by the answer it writes.
+        actor = Actor(org_id=org_id, user_id=user_id, run_id=(self.chat_state or {}).get("run_id"))
         try:
             version, metadata = await registry.add_version(
                 actor=actor,
@@ -671,6 +678,7 @@ class ImageGenerator:
                             graph_provider=graph_provider,
                             connector_name=Connectors.IMAGE_GENERATION,
                             source_tool="image_generator.generate_image",
+                            run_id=(self.chat_state or {}).get("run_id"),
                         )
                 except Exception:
                     logger.exception(
